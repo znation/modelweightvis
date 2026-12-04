@@ -129,7 +129,7 @@ checksum = "c3d036a3c4ab069c7b410a2ce876bd74808d2d0888a82667669f8e783a898bf1"
 [[package]]
 name = "arbvis"
 version = "0.1.0"
-source = "git+https://github.com/znation/arbvis?rev=75a78eb10d9f38425b3af1055a9078c72ae5737d#75a78eb10d9f38425b3af1055a9078c72ae5737d"
+source = "git+https://github.com/znation/arbvis?rev=1a8da46ff692964e15542eebf41001ae3c69d46b#1a8da46ff692964e15542eebf41001ae3c69d46b"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -144,7 +144,6 @@ dependencies = [
  "indicatif-log-bridge",
  "log",
  "lru",
- "memmap2",
  "png",
  "rayon",
  "reqwest",

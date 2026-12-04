@@ -119,10 +119,8 @@ async fn materialize_remote_arcs(
     let paths = arbvis::data::download_specs_to_paths(&specs_subset, progress_label).await?;
 
     for (i, path) in indices.into_iter().zip(paths) {
-        let f = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
-        let mmap =
-            unsafe { Mmap::map(&f) }.with_context(|| format!("mmap'ing {}", path.display()))?;
-        arcs[i] = Arc::new(Data::Mapped(mmap));
+        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        arcs[i] = Arc::new(Data::Mapped(bytes.into()));
     }
     Ok(())
 }
@@ -1568,8 +1566,8 @@ pub async fn build_multi_safetensors_diff_sources(
         let mut datas = Vec::with_capacity(files.len());
         let mut fmts = Vec::with_capacity(files.len());
         for p in files {
-            let f = File::open(p).with_context(|| format!("opening {}", p.display()))?;
-            datas.push(Arc::new(Data::Mapped(unsafe { Mmap::map(&f) }?)));
+            let bytes = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
+            datas.push(Arc::new(Data::Mapped(bytes.into())));
             fmts.push(SourceFormat::from_path(p).unwrap_or(SourceFormat::Safetensors));
         }
         Ok((datas, fmts))
@@ -2118,8 +2116,8 @@ async fn open_moe_model_sources(input: &str, stream: bool) -> anyhow::Result<Loa
         let mut fmts = Vec::with_capacity(files.len());
         let mut names = Vec::with_capacity(files.len());
         for p in &files {
-            let f = File::open(p).with_context(|| format!("opening {}", p.display()))?;
-            datas.push(Arc::new(Data::Mapped(unsafe { Mmap::map(&f) }?)));
+            let bytes = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
+            datas.push(Arc::new(Data::Mapped(bytes.into())));
             fmts.push(SourceFormat::from_path(p).unwrap_or(SourceFormat::Safetensors));
             names.push(
                 p.file_name()
