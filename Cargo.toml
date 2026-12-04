@@ -57,5 +57,17 @@ indicatif = "0.17"
 memmap2 = "0.9"
 reqwest = { version = "0.13", features = ["json"] }
 
+# `--live` runs a decode loop with a backward pass per token; on Apple
+# silicon that only reaches video rate on the GPU. Cargo unifies features
+# across target-specific entries, so macOS builds get candle's Metal backend
+# with no extra flag, and other platforms keep the CPU-only build.
+[target.'cfg(target_os = "macos")'.dependencies]
+candle-core = { version = "0.10", default-features = false, features = ["metal"] }
+candle-nn = { version = "0.10", default-features = false, features = ["metal"] }
+# The live view's fused kernels drive candle's Metal device directly; both
+# crates are already in the tree through candle-core's Metal backend.
+candle-metal-kernels = "0.10"
+objc2-metal = "0.3.2"
+
 [dev-dependencies]
 tempfile = "3"

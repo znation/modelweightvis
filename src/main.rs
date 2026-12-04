@@ -17,6 +17,10 @@ fn main() -> anyhow::Result<()> {
     // lifetime (drop stops the monitor). See `perf_monitor::spawn_if_enabled`.
     let _perf_monitor_stop = arbvis::perf_monitor_spawn_if_enabled();
     let model_args = modelweightvis::ModelArgs::parse();
+    // `--live` serves the live importance view instead of rendering.
+    if let Some(result) = modelweightvis::run_live(&model_args) {
+        return result;
+    }
     // `register_all` registers the tensor-aware plugins and wires every parsed
     // model-side flag (providers, layout mode, diff metric, finetune, probe)
     // into the registry. `run` then takes only the byte-only `arbvis::Args`.

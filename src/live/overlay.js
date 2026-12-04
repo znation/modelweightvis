@@ -1,0 +1,521 @@
+// Live importance overlay for a modelweightvis viewer.
+//
+// Injected into the rendered index.html by the live server (src/live/server.rs).
+// Subscribes to its Server-Sent Events, keeps a smoothed per-bin importance
+// state for every tensor, and paints it over the Leaflet tile map:
+//   brightness = how far the smoothed |importance| sits above that bin's
+//                baseline (calibration mean), on a log scale;
+//   hue        = net sign: green pushed toward the chosen token, red against.
+// The HUD shows the text as tokens. Each step scores the choice of one token
+// (over the runner-up). Its text arrives as a `token` event (never dropped) and
+// its bins as a `frame` event (dropped for a viewer that falls behind). The
+// token of the latest frame on the map is outlined, and every scored token
+// glows with the share its frame still has in the map's smoothed picture.
+// Relies on the viewer's globals: `map` plus either WIDTH/HEIGHT/WORLD_W/
+// WORLD_H (single-scene) or `activeScene` (multi-scene).
+(function () {
+  'use strict';
+  if (typeof map === 'undefined' || typeof L === 'undefined') {
+    console.error('[live] no Leaflet map on this page; overlay disabled');
+    return;
+  }
+
+  var CODES_PER_OCTAVE = 8;
+  var POW = new Float32Array(128);
+  for (var c = 1; c < 128; c++) POW[c] = Math.pow(2, (c - 127) / CODES_PER_OCTAVE);
+  var GREEN = [70, 255, 130], RED = [255, 70, 70];
+
+  // litPct: auto-contrast target, the share of bins (furthest above their own
+  // baseline) that glow. Importance is heavy-tailed, so a fixed ratio threshold
+  // leaves almost everything dark; adapting to the current distribution keeps a
+  // steady amount of light while the *pattern* moves with the text.
+  // dim: brightness (%) of the base tiles underneath, so the glow reads
+  // against the weight map instead of competing with its colours.
+  var cfg = { tau: 8, litPct: 4, idleFadeMs: 2000, dim: 35 };
+  var HB = 512, HLO = -6, HHI = 6;  // histogram of ln(ratio to baseline)
+  var hist = new Uint32Array(HB);
+  var thr = { lo: Math.log(2), hi: Math.log(4), init: false };
+  var tensors = [];
+  var needsDraw = true, lastFrameAt = 0, frames = 0, matched = 0;
+
+  // ---------- geometry ----------
+  function geom() {
+    if (typeof activeScene !== 'undefined' && activeScene) {
+      return { W: activeScene.width, H: activeScene.height, WW: activeScene.world_w, WH: activeScene.world_h };
+    }
+    return { W: WIDTH, H: HEIGHT, WW: WORLD_W, WH: WORLD_H };
+  }
+  function toPoint(g, x, y) {
+    return map.latLngToContainerPoint([-(y / g.H) * g.WH, (x / g.W) * g.WW]);
+  }
+
+  // ---------- overlay canvas ----------
+  var cvs = document.createElement('canvas');
+  cvs.style.cssText = 'position:absolute;left:0;top:0;pointer-events:none;z-index:450;';
+  map.getContainer().appendChild(cvs);
+  var ctx = cvs.getContext('2d');
+  var dpr = 1;
+  function resize() {
+    var s = map.getSize();
+    dpr = window.devicePixelRatio || 1;
+    cvs.width = Math.round(s.x * dpr);
+    cvs.height = Math.round(s.y * dpr);
+    cvs.style.width = s.x + 'px';
+    cvs.style.height = s.y + 'px';
+    needsDraw = true;
+  }
+  resize();
+  map.on('resize', resize);
+  map.on('move zoomend viewreset', function () { needsDraw = true; });
+  map.on('zoomstart', function () { cvs.style.opacity = 0; });
+  map.on('zoomend', function () { cvs.style.opacity = 1; });
+
+  // ---------- HUD ----------
+  var style = document.createElement('style');
+  style.textContent =
+    '#live-hud{position:absolute;left:10px;bottom:24px;z-index:1100;width:400px;background:rgba(0,0,0,.78);' +
+    'color:#ddd;font:12px/1.45 monospace;border-radius:4px;padding:8px 10px;box-sizing:border-box}' +
+    '#live-hud textarea{width:100%;height:54px;box-sizing:border-box;background:#111;color:#eee;border:1px solid #444;' +
+    'border-radius:3px;font:12px monospace;padding:4px;resize:vertical}' +
+    '#live-hud button{margin:4px 6px 4px 0;background:#2a2a2a;color:#eee;border:1px solid #555;border-radius:3px;' +
+    'font:12px monospace;padding:3px 8px;cursor:pointer}#live-hud button:hover{background:#3a3a3a}' +
+    '#live-hud button:disabled{opacity:.4;cursor:default}' +
+    '#live-text{position:relative;max-height:200px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;' +
+    'color:#fff;margin:4px 0;border-top:1px solid #333;padding-top:4px}' +
+    '#live-text span{border-radius:2px}#live-text span.mk{color:#777}' +
+    '#live-text span.cur{outline:1px solid rgb(255,200,60)}' +
+    '#live-text span.miss{text-decoration:underline dotted rgba(255,110,110,.5)}' +
+    '#live-hud label{display:flex;align-items:center;gap:6px;color:#aaa}#live-hud input[type=range]{flex:1}' +
+    '#live-stat{color:#888;margin-top:2px}#live-now{color:#aaa;min-height:1.45em}' +
+    '#live-now b.g{color:rgb(70,255,130)}#live-now b.r{color:rgb(255,70,70)}';
+  document.head.appendChild(style);
+
+  var hud = document.createElement('div');
+  hud.id = 'live-hud';
+  function el(tag, attrs, text) {
+    var e = document.createElement(tag);
+    for (var k in attrs) e.setAttribute(k, attrs[k]);
+    if (text) e.textContent = text;
+    return e;
+  }
+  // The colour key; once frames arrive, the decision the latest one scores.
+  var decision = el('div', { id: 'live-now' });
+  function showKey() {
+    decision.textContent = '';
+    decision.removeAttribute('title');
+    decision.appendChild(el('b', { class: 'g' }, '■ pushed toward'));
+    decision.appendChild(document.createTextNode(' / '));
+    decision.appendChild(el('b', { class: 'r' }, '■ against'));
+    decision.appendChild(document.createTextNode(' the chosen token'));
+  }
+  showKey();
+  var ta = el('textarea', { placeholder: 'Prompt to generate from, or text to read…' });
+  var bGen = el('button', {}, 'Generate');
+  var bRead = el('button', {}, 'Read as text');
+  var text = el('div', { id: 'live-text' });
+  // Playback: steps per second (0 = as fast as the model runs), pause, step.
+  var RATES = [1, 2, 4, 8, 16, 32, 0];
+  var paceLbl = el('label', {}, 'speed');
+  var paceIn = el('input', { type: 'range', min: '0', max: String(RATES.length - 1), step: '1',
+    value: String(RATES.length - 1) });
+  var paceVal = el('span', {}, 'max');
+  var bPause = el('button', {}, 'Pause');
+  var bStep = el('button', {}, 'Step');
+  bStep.disabled = true;
+  [paceIn, paceVal, bPause, bStep].forEach(function (n) { paceLbl.appendChild(n); });
+  var tauLbl = el('label', {}, 'smooth');
+  var tauIn = el('input', { type: 'range', min: '1', max: '64', value: String(cfg.tau) });
+  var tauVal = el('span', {}, cfg.tau + ' tok');
+  tauLbl.appendChild(tauIn); tauLbl.appendChild(tauVal);
+  var gainLbl = el('label', {}, 'lit');
+  var gainIn = el('input', { type: 'range', min: '0.5', max: '20', step: '0.5', value: String(cfg.litPct) });
+  var gainVal = el('span', {}, cfg.litPct + '% of bins');
+  gainLbl.appendChild(gainIn); gainLbl.appendChild(gainVal);
+  var dimLbl = el('label', {}, 'map');
+  var dimIn = el('input', { type: 'range', min: '0', max: '100', step: '5', value: String(cfg.dim) });
+  var dimVal = el('span', {}, cfg.dim + '% bright');
+  dimLbl.appendChild(dimIn); dimLbl.appendChild(dimVal);
+  var stat = el('div', { id: 'live-stat' }, 'connecting…');
+  [decision, ta, bGen, bRead, text, paceLbl, tauLbl, gainLbl, dimLbl, stat].forEach(function (n) { hud.appendChild(n); });
+  document.body.appendChild(hud);
+  L.DomEvent.disableClickPropagation(hud);
+  L.DomEvent.disableScrollPropagation(hud);
+
+  tauIn.addEventListener('input', function () {
+    cfg.tau = +tauIn.value; tauVal.textContent = cfg.tau + ' tok';
+  });
+  gainIn.addEventListener('input', function () {
+    cfg.litPct = +gainIn.value; gainVal.textContent = cfg.litPct + '% of bins';
+    updateContrast(true);
+    tensors.forEach(function (t) { t.dirty = true; }); needsDraw = true;
+  });
+  function applyDim() {
+    var pane = map.getPane('tilePane');
+    if (pane) pane.style.filter = cfg.dim >= 100 ? '' : 'brightness(' + cfg.dim / 100 + ') saturate(0.4)';
+  }
+  applyDim();
+  dimIn.addEventListener('input', function () {
+    cfg.dim = +dimIn.value; dimVal.textContent = cfg.dim + '% bright'; applyDim();
+  });
+  function send(mode) {
+    var v = ta.value;
+    if (!v.trim()) return;
+    fetch('live/prompt', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: v, mode: mode }) })
+      .then(function (r) { if (!r.ok) setStat('prompt rejected: HTTP ' + r.status); })
+      .catch(function (e) { setStat('prompt failed: ' + e); });
+  }
+  bGen.addEventListener('click', function () { send('generate'); });
+  bRead.addEventListener('click', function () { send('read'); });
+
+  var paused = false;
+  function rateLabel(r) { return r > 0 ? r + ' tok/s' : 'max'; }
+  function pace(body) {
+    fetch('live/pace', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      .catch(function (e) { setStat('pace failed: ' + e); });
+  }
+  paceIn.addEventListener('input', function () { paceVal.textContent = rateLabel(RATES[+paceIn.value]); });
+  paceIn.addEventListener('change', function () { pace({ rate: RATES[+paceIn.value] }); });
+  bPause.addEventListener('click', function () { pace({ paused: !paused }); });
+  bStep.addEventListener('click', function () { pace({ step: true }); });
+  // The server's settings, shared by every open viewer.
+  function onPace(p) {
+    paused = !!p.paused;
+    bPause.textContent = paused ? 'Resume' : 'Pause';
+    bStep.disabled = !paused;
+    var i = RATES.indexOf(p.rate);
+    if (i < 0) i = RATES.length - 1;
+    paceIn.value = String(i);
+    paceVal.textContent = rateLabel(p.rate);
+    refreshStat();
+  }
+
+  var statState = 'connecting';
+  function setStat(s) { statState = s; refreshStat(); }
+  function refreshStat() {
+    stat.textContent = statState + (paused ? ' · paused' : '') + ' · ' + matched + '/' + tensors.length +
+      ' tensors on map · ' + frames + ' frames' + (tps && !paused ? ' · ' + tps + ' tok/s' : '');
+  }
+
+  // ---------- data ----------
+  function b64bytes(s) {
+    var bin = atob(s), u = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+    return u;
+  }
+
+  function init(meta, labels) {
+    var files = Array.isArray(labels) ? labels : (labels.files || []);
+    if (!files.length && labels.scenes) {
+      labels.scenes.forEach(function (s) { files = files.concat(s.files || []); });
+    }
+    var bbox = {};
+    files.forEach(function (f) { bbox[f.name] = f.bbox; });
+    var base = meta.baseline ? new Float32Array(b64bytes(meta.baseline).buffer) : null;
+    var off = 0;
+    tensors = meta.tensors.map(function (m) {
+      var n = m.rb * m.cb;
+      var bb = bbox[m.name];
+      if (!bb && m.name === 'lm_head.weight') {
+        for (var k in bbox) if (/embed_tokens\.weight$/.test(k)) { bb = bbox[k]; break; }
+      }
+      var c = document.createElement('canvas');
+      c.width = m.cb; c.height = m.rb;
+      var cx = c.getContext('2d');
+      var t = {
+        name: m.name, rb: m.rb, cb: m.cb, n: n, off: off, bbox: bb || null,
+        // abs / sig: per-token smoothed targets; dAbs / dSig: what is drawn,
+        // eased toward the targets every animation frame for 60 fps motion.
+        abs: new Float32Array(n), sig: new Float32Array(n),
+        dAbs: new Float32Array(n), dSig: new Float32Array(n), lr: new Float32Array(n),
+        base: base ? base.subarray(off, off + n) : new Float32Array(n),
+        learnBase: !base, seen: 0, eps: 1e-12,
+        // fx / fy: bins per painted pixel when the tensor is drawn smaller than
+        // its bin grid (max-pooled, so a lit bin never vanishes when zoomed out).
+        cvs: c, ctx: cx, img: cx.createImageData(m.cb, m.rb), fx: 1, fy: 1, dirty: true,
+      };
+      if (base) {
+        var s = 0;
+        for (var i = 0; i < n; i++) s += t.base[i];
+        t.eps = Math.max(1e-3 * s / n, 1e-12);
+      }
+      off += n;
+      return t;
+    });
+    window.__live = { tensors: tensors, cfg: cfg };  // debugging handle
+    matched = tensors.filter(function (t) { return t.bbox; }).length;
+    var missing = tensors.filter(function (t) { return !t.bbox; }).map(function (t) { return t.name; });
+    if (missing.length) console.warn('[live] tensors with no rectangle in labels.json:', missing);
+    refreshStat();
+  }
+
+  // One step's importance bins: fold them into every tensor's moving averages.
+  // A new text restarts the averages; the first frames get larger steps
+  // (1/n for the n-th) so its first picture is not drowned in zeros.
+  function onFrame(fr) {
+    var q = new Int8Array(b64bytes(fr.data).buffer);
+    since++;
+    var a = Math.max(1 / cfg.tau, 1 / since), aBase = 1 / 400;
+    for (var ti = 0; ti < tensors.length; ti++) {
+      var t = tensors[ti], m = fr.scales[ti], o = t.off;
+      t.seen++;
+      for (var i = 0; i < t.n; i++) {
+        var code = q[o + i], v = 0;
+        if (code > 0) v = m * POW[code];
+        else if (code < 0) v = -m * POW[-code];
+        var av = v < 0 ? -v : v;
+        t.abs[i] += a * (av - t.abs[i]);
+        t.sig[i] += a * (v - t.sig[i]);
+        if (t.learnBase) t.base[i] += (t.seen === 1 ? 1 : aBase) * (av - t.base[i]);
+      }
+      if (t.learnBase) {
+        var s = 0;
+        for (var j = 0; j < t.n; j++) s += t.base[j];
+        t.eps = Math.max(1e-3 * s / t.n, 1e-12);
+      }
+      t.dirty = true;
+    }
+    frames++;
+    lastFrameAt = performance.now();
+    needsDraw = true;
+    textFrame(fr.pos + 1, a);
+    refreshStat();
+  }
+
+  // ---------- text ----------
+  // Each scored token's glow is its frame's share of the map's moving average,
+  // kept the same way: every frame scales the old shares by (1 - a) and adds a
+  // to its own token; the idle fade and the per-animation-frame easing match
+  // the map's too. A share of aRef (the latest frame's step) glows fully.
+  var toks = [];         // one span per token of the current text
+  var tw = [], sw = [];  // per span: target share, and the eased share drawn
+  var live = [], inLive = [];  // spans with any glow
+  var aRef = 1, since = 0, cur = -1, tps = 0;
+
+  function quote(s) { return '‹' + String(s).replace(/\n/g, '⏎').replace(/\t/g, '⇥') + '›'; }
+  function fmtMargin(m) { return typeof m === 'number' ? (m >= 0 ? '+' : '') + m.toFixed(2) : '?'; }
+
+  function markLive(k) {
+    if (inLive[k]) return;
+    inLive[k] = true; live.push(k);
+    tw[k] = tw[k] || 0; sw[k] = sw[k] || 0;
+  }
+  function setCur(k) {
+    if (cur >= 0 && toks[cur]) toks[cur].classList.remove('cur');
+    cur = k;
+    if (k >= 0) toks[k].classList.add('cur');
+  }
+  // A token that ends mid-character has no text of its own; the next one
+  // shows the character. Score it on that span.
+  function spanOf(j) {
+    while (j + 1 < toks.length && !toks[j].textContent) j++;
+    return j;
+  }
+
+  function addToken(s, marker, parent) {
+    var sp = document.createElement('span');
+    sp.textContent = s;
+    if (marker) sp.className = 'mk';
+    (parent || text).appendChild(sp);
+    toks.push(sp);
+    if (s) absorbEmpty(toks.length - 1);
+  }
+  // Hand the glow, outline, tooltip and miss mark of the empty spans just
+  // before span k (bytes of the character it completes) over to it.
+  function absorbEmpty(k) {
+    var to = toks[k];
+    for (var e = k - 1; e >= 0 && !toks[e].textContent; e--) {
+      var from = toks[e];
+      if (inLive[e]) { markLive(k); tw[k] += tw[e]; sw[k] += sw[e]; tw[e] = sw[e] = 0; }
+      if (from.title) { to.title = from.title + (to.title ? '\n' + to.title : ''); from.removeAttribute('title'); }
+      if (from.classList.contains('miss')) to.classList.add('miss');
+      if (cur === e) setCur(k);
+    }
+  }
+
+  function onPrompt(p) {
+    toks = []; tw = []; sw = []; live = []; inLive = []; aRef = 1; since = 0; cur = -1;
+    text.textContent = '';
+    var marks = {};
+    (p.markers || []).forEach(function (i) { marks[i] = true; });
+    var frag = document.createDocumentFragment();
+    (p.tokens || []).forEach(function (s, i) { addToken(s, marks[i], frag); });
+    text.appendChild(frag);
+    text.scrollTop = 0;
+    showKey();
+    // Restart the map's averages too: the old text eases out as the new one
+    // arrives, instead of lingering for `smooth` tokens.
+    tensors.forEach(function (t) { t.abs.fill(0); t.sig.fill(0); });
+    if (frames > 0) lastFrameAt = performance.now();
+  }
+
+  // A step read the token at tk.pos and chose the one after it (token j).
+  function onToken(tk) {
+    var j = tk.pos + 1;
+    if (tk.token != null && j === toks.length) addToken(tk.token, tk.marker);
+    showDecision(tk);
+    tps = tk.tps || 0;
+    refreshStat();
+    if (j >= toks.length) return;  // joined mid-run: this text's start is missing
+    var sp = toks[spanOf(j)];
+    var line = 'token ' + j + ': ' + quote(tk.chose) + ' over ' + quote(tk.runner_up) + ', margin ' + fmtMargin(tk.margin);
+    sp.title = sp.title ? sp.title + '\n' + line : line;
+    if (typeof tk.margin === 'number' && tk.margin < 0) sp.classList.add('miss');
+    var top = sp.offsetTop, h = text.clientHeight;
+    if (top < text.scrollTop || top + sp.offsetHeight > text.scrollTop + h) text.scrollTop = top - h / 3;
+  }
+
+  // The map took a frame scoring token j with step a.
+  function textFrame(j, a) {
+    for (var n = 0; n < live.length; n++) tw[live[n]] *= 1 - a;
+    aRef = a;
+    if (j >= toks.length) return;
+    var k = spanOf(j);
+    markLive(k);
+    tw[k] += a;
+    setCur(k);
+  }
+
+  // Ease every glowing span toward its share, like the map's bins.
+  function easeText(idle) {
+    var keep = [];
+    for (var n = 0; n < live.length; n++) {
+      var k = live[n];
+      if (idle) tw[k] *= 0.95;
+      sw[k] += EASE * (tw[k] - sw[k]);
+      var v = Math.min(sw[k] / aRef, 1);
+      toks[k].style.background = v > 0.01 ? 'rgba(255,200,60,' + (0.55 * v).toFixed(3) + ')' : '';
+      if (v > 0.01 || tw[k] / aRef > 0.01) keep.push(k);
+      else { tw[k] = sw[k] = 0; inLive[k] = false; }
+    }
+    live = keep;
+  }
+
+  function showDecision(tk) {
+    decision.textContent = '';
+    decision.appendChild(el('b', { class: 'g' }, '■ toward ' + quote(tk.chose)));
+    decision.appendChild(document.createTextNode('  '));
+    decision.appendChild(el('b', { class: 'r' }, '■ toward ' + quote(tk.runner_up)));
+    decision.appendChild(document.createTextNode('  margin ' + fmtMargin(tk.margin)));
+    decision.title = 'This step explains choosing ' + quote(tk.chose) + ' over the runner-up ' + quote(tk.runner_up) +
+      ': green weights raised logit(chosen) - logit(runner-up), red lowered it. The margin is that difference; ' +
+      'it is negative when the model preferred the runner-up.';
+  }
+
+  // Recompute every bin's ln(ratio to baseline) and the auto-contrast window:
+  // lo = the (100 - litPct) percentile, hi = 8x rarer. lo never drops below 0,
+  // so a bin is only ever lit when it is above its own baseline.
+  function updateContrast(snap, freeze) {
+    hist.fill(0);
+    var total = 0, scale = HB / (HHI - HLO);
+    for (var ti = 0; ti < tensors.length; ti++) {
+      var t = tensors[ti];
+      for (var i = 0; i < t.n; i++) {
+        var v = Math.log((t.dAbs[i] + t.eps) / (t.base[i] + t.eps));
+        t.lr[i] = v;
+        var b = Math.floor((v - HLO) * scale);
+        hist[b < 0 ? 0 : (b >= HB ? HB - 1 : b)]++;
+        total++;
+      }
+    }
+    if (!total || freeze) return;  // frozen during the idle fade so it fades
+    function quantile(q) {
+      var want = q * total, acc = 0;
+      for (var k = 0; k < HB; k++) { acc += hist[k]; if (acc >= want) return HLO + (k + 1) / scale; }
+      return HHI;
+    }
+    var p = cfg.litPct / 100;
+    var lo = Math.max(0, quantile(1 - p)), hi = Math.max(lo + 0.1, quantile(1 - p / 8));
+    if (snap || !thr.init) { thr.lo = lo; thr.hi = hi; thr.init = true; }
+    else { thr.lo += 0.1 * (lo - thr.lo); thr.hi += 0.1 * (hi - thr.hi); }
+  }
+
+  function paint(t) {
+    var fx = t.fx, fy = t.fy, pw = Math.ceil(t.cb / fx), ph = Math.ceil(t.rb / fy);
+    if (t.cvs.width !== pw || t.cvs.height !== ph) {
+      t.cvs.width = pw; t.cvs.height = ph;
+      t.img = t.ctx.createImageData(pw, ph);
+    }
+    var d = t.img.data, lo = thr.lo, span = thr.hi - thr.lo;
+    d.fill(0);
+    for (var r = 0; r < t.rb; r++) {
+      var row = ((r / fy) | 0) * pw, i = r * t.cb;
+      for (var c = 0; c < t.cb; c++, i++) {
+        var a = (t.lr[i] - lo) / span;
+        if (a <= 0) continue;
+        var A = a >= 1 ? 255 : Math.round(a * 255), p = (row + ((c / fx) | 0)) * 4;
+        if (A <= d[p + 3]) continue;  // keep the brightest bin in each pooled pixel
+        var col = t.dSig[i] >= 0 ? GREEN : RED;
+        d[p] = col[0]; d[p + 1] = col[1]; d[p + 2] = col[2]; d[p + 3] = A;
+      }
+    }
+    t.ctx.putImageData(t.img, 0, 0);
+    t.dirty = false;
+  }
+
+  var EASE = 0.3;      // per animation frame: ~90% of the way to a new token in ~6 frames
+  var fading = false;  // decaying targets after generation stops
+  function draw() {
+    requestAnimationFrame(draw);
+    var now = performance.now();
+    var idle = frames > 0 && !paused && now - lastFrameAt > cfg.idleFadeMs;
+    if (!idle) fading = true;  // re-arm the fade for the next pause
+    var animate = frames > 0 && (now - lastFrameAt < 600 || (idle && fading));
+    if (animate) {
+      var lit = false;
+      for (var ti = 0; ti < tensors.length; ti++) {
+        var t = tensors[ti];
+        for (var i = 0; i < t.n; i++) {
+          if (idle) t.abs[i] *= 0.95;  // fade out once tokens stop arriving
+          t.dAbs[i] += EASE * (t.abs[i] - t.dAbs[i]);
+          t.dSig[i] += EASE * (t.sig[i] - t.dSig[i]);
+          if (t.dAbs[i] > t.base[i]) lit = true;
+        }
+        t.dirty = true;
+      }
+      if (idle && !lit) fading = false;
+      updateContrast(false, idle);
+      needsDraw = true;
+    }
+    if (live.length && (animate || idle)) easeText(idle);
+    if (!needsDraw) return;
+    needsDraw = false;
+    var g = geom(), size = map.getSize();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, size.x, size.y);
+    ctx.imageSmoothingEnabled = false;
+    for (ti = 0; ti < tensors.length; ti++) {
+      t = tensors[ti];
+      if (!t.bbox) continue;
+      var p0 = toPoint(g, t.bbox[0], t.bbox[1]), p1 = toPoint(g, t.bbox[2], t.bbox[3]);
+      var w = p1.x - p0.x, h = p1.y - p0.y;
+      if (p0.x > size.x || p0.y > size.y || p0.x + w < 0 || p0.y + h < 0) continue;
+      var fx = Math.ceil(t.cb / Math.max(w * dpr, 1)), fy = Math.ceil(t.rb / Math.max(h * dpr, 1));
+      if (fx !== t.fx || fy !== t.fy) { t.fx = fx; t.fy = fy; t.dirty = true; }
+      if (t.dirty) paint(t);
+      ctx.drawImage(t.cvs, p0.x, p0.y, Math.max(w, 1), Math.max(h, 1));
+    }
+  }
+
+  function start() {
+    Promise.all([
+      fetch('live/meta').then(function (r) { if (!r.ok) throw new Error('meta HTTP ' + r.status); return r.json(); }),
+      fetch('labels.json').then(function (r) { return r.json(); }),
+    ]).then(function (res) {
+      init(res[0], res[1]);
+      var es = new EventSource('live/stream');
+      es.addEventListener('token', function (e) { onToken(JSON.parse(e.data)); });
+      es.addEventListener('frame', function (e) { onFrame(JSON.parse(e.data)); });
+      es.addEventListener('status', function (e) { var s = JSON.parse(e.data); setStat(s.state + (s.detail ? ': ' + s.detail : '')); });
+      es.addEventListener('prompt', function (e) { onPrompt(JSON.parse(e.data)); });
+      es.addEventListener('pace', function (e) { onPace(JSON.parse(e.data)); });
+      es.onerror = function () { setStat('disconnected (retrying)'); };
+      requestAnimationFrame(draw);
+    }).catch(function () {
+      // The tap serves meta only after loading + calibrating; poll until then.
+      setStat('waiting for the tap (loading / calibrating)…');
+      setTimeout(start, 1500);
+    });
+  }
+  start();
+})();

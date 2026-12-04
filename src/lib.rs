@@ -32,6 +32,7 @@ mod format;
 mod format_plugin;
 mod hooks;
 mod layout;
+mod live;
 mod probe;
 mod tiled;
 
@@ -49,6 +50,12 @@ use arbvis::Registry;
 
 use crate::finetune::FinetuneForce;
 use crate::format::DiffMetric;
+
+/// Run `--live` if it was passed: serves the live importance view until
+/// interrupted. `None` when `--live` is absent (render as usual).
+pub fn run_live(args: &ModelArgs) -> Option<anyhow::Result<()>> {
+    Some(args.live_opts()?.and_then(live::run))
+}
 
 /// Register every tensor-aware plugin on `registry` and wire the parsed CLI
 /// flags (`args`) into it.
