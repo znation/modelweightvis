@@ -52,9 +52,10 @@ use crate::finetune::FinetuneForce;
 use crate::format::DiffMetric;
 
 /// Run `--live` if it was passed: serves the live importance view until
-/// interrupted. `None` when `--live` is absent (render as usual).
-pub fn run_live(args: &ModelArgs) -> Option<anyhow::Result<()>> {
-    Some(args.live_opts()?.and_then(live::run))
+/// interrupted. `None` when `--live` is absent (render as usual). `rt` renders
+/// the viewer when no `--live-viewer` was given.
+pub fn run_live(args: &ModelArgs, rt: &tokio::runtime::Runtime) -> Option<anyhow::Result<()>> {
+    Some(args.live_opts()?.and_then(|opts| live::run(opts, rt)))
 }
 
 /// Register every tensor-aware plugin on `registry` and wire the parsed CLI

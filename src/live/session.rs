@@ -19,6 +19,7 @@ use super::engine::{self, Engine};
 use super::server::{serve, Hub, Mode, Pace, Prompt, Shared};
 use super::step::{Choice, Rng, StepOut};
 use super::text::{Detok, TextCodec};
+use super::viewer;
 
 /// Text the default calibration baseline is measured on (shared with `--probe`).
 const DEFAULT_CALIBRATION: &str = include_str!("../probe/probe_default.txt");
@@ -37,21 +38,29 @@ pub enum Calibration {
 pub struct LiveOpts {
     /// Local checkpoint directory (config.json, tokenizer.json, safetensors).
     pub model: PathBuf,
-    /// A `modelweightvis --out` directory rendered from the same checkpoint.
-    pub viewer: PathBuf,
+    /// MODEL as given, for display.
+    pub name: String,
+    /// A `modelweightvis --out` directory rendered from the same checkpoint;
+    /// `None` renders one into the temp dir (see [`super::viewer::cached`]).
+    pub viewer: Option<PathBuf>,
     pub port: u16,
     pub bin_px: usize,
     pub max_tokens: usize,
     pub temp: f32,
     pub calibration: Calibration,
     pub cpu: bool,
+    /// Open the viewer in the default browser once it is served.
+    pub open: bool,
 }
 
-pub fn run(opts: LiveOpts) -> anyhow::Result<()> {
-    let viewer = opts
-        .viewer
-        .canonicalize()
-        .with_context(|| format!("--live-viewer {}", opts.viewer.display()))?;
+/// `rt` runs the viewer render when `opts.viewer` is `None`.
+pub fn run(opts: LiveOpts, rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
+    let viewer = match &opts.viewer {
+        Some(dir) => dir
+            .canonicalize()
+            .with_context(|| format!("--live-viewer {}", dir.display()))?,
+        None => viewer::cached(&opts.model, &opts.name, rt)?,
+    };
     if !viewer.join("index.html").is_file() {
         bail!(
             "{} has no index.html; pass a directory rendered with `modelweightvis <model> --out <dir>`",
@@ -72,8 +81,11 @@ pub fn run(opts: LiveOpts) -> anyhow::Result<()> {
     std::thread::spawn(move || serve(listener, server_state));
     let url = format!("http://127.0.0.1:{}/", opts.port);
     eprintln!("[live] serving {} at {url}", viewer.display());
+    if opts.open {
+        open_browser(&url);
+    }
     let hub = &shared.hub;
-    let model_name = opts.model.display().to_string();
+    let model_name = opts.name.clone();
     hub.publish(
         "status",
         &json!({"state": "loading", "detail": format!("loading {model_name}")}),
@@ -189,6 +201,29 @@ pub fn run(opts: LiveOpts) -> anyhow::Result<()> {
         hub.publish("status", &json!({"state": "ready", "detail": detail}));
     }
     Ok(())
+}
+
+/// Open `url` in the default browser; a failure only costs the convenience.
+fn open_browser(url: &str) {
+    let mut cmd = if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", ""]);
+        c
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    let spawned = cmd
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    match spawned {
+        // Reap it off the main thread; the opener exits once the browser has the URL.
+        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+        Err(e) => log::warn!("live: could not open a browser ({e}); open {url}"),
+    }
 }
 
 fn pick_device(cpu: bool) -> Device {
@@ -605,13 +640,15 @@ mod tests {
         let codec = test_codec(dir.path(), true);
         let opts = LiveOpts {
             model: dir.path().into(),
-            viewer: dir.path().into(),
+            name: "tiny".into(),
+            viewer: Some(dir.path().into()),
             port: 0,
             bin_px: 1,
             max_tokens,
             temp: 0.0,
             calibration: Calibration::Off,
             cpu: true,
+            open: false,
         };
         let prompt = Prompt {
             mode,

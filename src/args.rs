@@ -27,6 +27,18 @@ use crate::format::{DiffMetric, SummaryStat};
 use crate::live::{resolve_model_dir, Calibration, LiveOpts};
 use crate::probe::{ProbeOpts, ProbeSource};
 
+/// Everything that picks what to render or where: `--live` renders nothing.
+const LIVE_REFUSES: [&str; 8] = [
+    "moe",
+    "diff",
+    "files",
+    "file_list",
+    "out",
+    "space",
+    "three_d",
+    "regen_html",
+];
+
 /// CLI mirror of [`crate::format::DiffMetric`]. Kept separate from the core type so
 /// the clap derive's variant-doc strings and enum-discoverable help text
 /// don't leak into the library API.
@@ -147,6 +159,16 @@ impl From<LayoutArg> for LayoutMode {
 /// group name and trip a debug-build assertion in clap.
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
+// The `--live-*` flags need `--live`, and are refused with what `--live` is
+// refused with. A plain `requires = "live"` is not enough: clap excuses a
+// missing requirement when it conflicts with an argument that is present, so
+// `--live-cpu some/file` would pass and silently drop the flag.
+#[command(group(
+    clap::ArgGroup::new("live_flags")
+        .multiple(true)
+        .requires("live")
+        .conflicts_with_all(LIVE_REFUSES)
+))]
 // `--probe*` only make sense alongside the MoE viewer, expressed as a
 // `requires = "moe"` on each probe flag.
 pub struct ModelArgs {
@@ -276,25 +298,24 @@ pub struct ModelArgs {
     /// Light up a rendered viewer live. Runs MODEL (a dense Llama / Qwen2 /
     /// Qwen3 checkpoint: a local directory, or `org/name` / `hf://org/name`
     /// already in the local Hugging Face cache) token by token, and streams how
-    /// much each block of weights mattered for each chosen token to the viewer
-    /// in `--live-viewer`, served at http://127.0.0.1:PORT/ until interrupted.
-    /// Uses the Apple-silicon GPU when there is one.
+    /// much each block of weights mattered for each chosen token to a rendered
+    /// viewer, served at http://127.0.0.1:PORT/ (and opened in the browser)
+    /// until interrupted. Uses the Apple-silicon GPU when there is one.
     #[arg(
         long,
         value_name = "MODEL",
-        requires = "live_viewer",
-        // Everything that picks what to render or where: --live renders nothing.
-        conflicts_with_all = ["moe", "diff", "files", "file_list", "out", "space", "three_d", "regen_html"],
+        conflicts_with_all = LIVE_REFUSES,
         help_heading = "Live view"
     )]
     pub live: Option<String>,
 
     /// Viewer directory rendered with `modelweightvis <MODEL> --out DIR` from
-    /// the same (unquantized) checkpoint.
+    /// the same (unquantized) checkpoint. Default: render one into the system
+    /// temp dir on first use, and reuse it while the checkpoint is unchanged.
     #[arg(
         long,
         value_name = "DIR",
-        requires = "live",
+        group = "live_flags",
         help_heading = "Live view"
     )]
     pub live_viewer: Option<PathBuf>,
@@ -303,20 +324,20 @@ pub struct ModelArgs {
     #[arg(
         long,
         default_value_t = 8765,
-        requires = "live",
+        group = "live_flags",
         help_heading = "Live view"
     )]
     pub live_port: u16,
 
     /// Canvas pixels per display bin: smaller is a finer grid and bigger frames.
-    #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u32).range(1..), requires = "live", help_heading = "Live view")]
+    #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u32).range(1..), group = "live_flags", help_heading = "Live view")]
     pub live_bin_px: u32,
 
     /// Most tokens generated per prompt.
     #[arg(
         long,
         default_value_t = 400,
-        requires = "live",
+        group = "live_flags",
         help_heading = "Live view"
     )]
     pub live_max_tokens: usize,
@@ -325,7 +346,7 @@ pub struct ModelArgs {
     #[arg(
         long,
         default_value_t = 0.7,
-        requires = "live",
+        group = "live_flags",
         help_heading = "Live view"
     )]
     pub live_temp: f32,
@@ -335,19 +356,23 @@ pub struct ModelArgs {
     #[arg(
         long,
         value_name = "PATH",
-        requires = "live",
+        group = "live_flags",
         conflicts_with = "live_no_calibration",
         help_heading = "Live view"
     )]
     pub live_calibration: Option<PathBuf>,
 
     /// Skip calibration; the viewer learns a running baseline instead.
-    #[arg(long, requires = "live", help_heading = "Live view")]
+    #[arg(long, group = "live_flags", help_heading = "Live view")]
     pub live_no_calibration: bool,
 
     /// Run on the CPU even when a GPU is available.
-    #[arg(long, requires = "live", help_heading = "Live view")]
+    #[arg(long, group = "live_flags", help_heading = "Live view")]
     pub live_cpu: bool,
+
+    /// Don't open the viewer in the browser.
+    #[arg(long, group = "live_flags", help_heading = "Live view")]
+    pub live_no_open: bool,
 }
 
 impl ModelArgs {
@@ -390,15 +415,17 @@ impl ModelArgs {
             (Some(p), false) => Calibration::File(p.clone()),
             (None, false) => Calibration::Default,
         };
-        Some(resolve_model_dir(model).map(|model| LiveOpts {
-            model,
-            viewer: self.live_viewer.clone().unwrap_or_default(),
+        Some(resolve_model_dir(model).map(|dir| LiveOpts {
+            model: dir,
+            name: model.to_string(),
+            viewer: self.live_viewer.clone(),
             port: self.live_port,
             bin_px: self.live_bin_px as usize,
             max_tokens: self.live_max_tokens,
             temp: self.live_temp,
             calibration,
             cpu: self.live_cpu,
+            open: !self.live_no_open,
         }))
     }
 }
@@ -409,7 +436,11 @@ mod tests {
     use std::path::Path;
 
     fn parse<const N: usize>(args: [&str; N]) -> Result<ModelArgs, clap::Error> {
-        ModelArgs::try_parse_from(std::iter::once("modelweightvis").chain(args))
+        parse_slice(&args)
+    }
+
+    fn parse_slice(args: &[&str]) -> Result<ModelArgs, clap::Error> {
+        ModelArgs::try_parse_from(std::iter::once("modelweightvis").chain(args.iter().copied()))
     }
 
     #[test]
@@ -428,8 +459,15 @@ mod tests {
         .unwrap();
         let o = a.live_opts().unwrap().unwrap();
         assert_eq!((o.port, o.bin_px, o.max_tokens), (9000, 32, 400));
-        assert_eq!(o.viewer, Path::new("v"));
-        assert!(matches!(o.calibration, Calibration::Off) && !o.cpu);
+        assert_eq!(o.viewer.as_deref(), Some(Path::new("v")));
+        assert!(matches!(o.calibration, Calibration::Off) && !o.cpu && o.open);
+        let o = parse(["--live", m, "--live-no-open"])
+            .unwrap()
+            .live_opts()
+            .unwrap()
+            .unwrap();
+        assert!(o.viewer.is_none() && !o.open, "--live-viewer is optional");
+        assert_eq!(o.name, m);
         let a = parse([
             "--live",
             m,
@@ -444,11 +482,17 @@ mod tests {
             Calibration::File(_)
         ));
         assert!(parse(["hf://x/y"]).unwrap().live_opts().is_none());
-        assert!(parse(["--live", m]).is_err(), "--live needs --live-viewer");
-        assert!(
-            parse(["--live-port", "1", "hf://x/y"]).is_err(),
-            "--live-* needs --live"
-        );
+        for orphan in [
+            &["--live-port", "1", "hf://x/y"][..],
+            &["--live-cpu", "hf://x/y"],
+            &["--live-viewer", "v", "--out", "o", "hf://x/y"],
+            &["--live-no-open"],
+        ] {
+            assert!(
+                parse_slice(orphan).is_err(),
+                "{orphan:?}: --live-* needs --live"
+            );
+        }
         for render in [
             &["hf://x/y"][..],
             &["--out", "o"],
@@ -457,7 +501,7 @@ mod tests {
             &["--regen-html", "d"],
             &["--moe", "x"],
         ] {
-            let mut argv = vec!["modelweightvis", "--live", m, "--live-viewer", "v"];
+            let mut argv = vec!["modelweightvis", "--live", m];
             argv.extend_from_slice(render);
             assert!(
                 ModelArgs::try_parse_from(argv).is_err(),
@@ -465,7 +509,7 @@ mod tests {
             );
         }
         assert!(parse(["--live", m, "--live-viewer", "v", "--live-bin-px", "0"]).is_err());
-        let missing = parse(["--live", "no/such-model-here", "--live-viewer", "v"]).unwrap();
+        let missing = parse(["--live", "no/such-model-here"]).unwrap();
         assert!(missing.live_opts().unwrap().is_err());
     }
 

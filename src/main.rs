@@ -18,7 +18,7 @@ fn main() -> anyhow::Result<()> {
     let _perf_monitor_stop = arbvis::perf_monitor_spawn_if_enabled();
     let model_args = modelweightvis::ModelArgs::parse();
     // `--live` serves the live importance view instead of rendering.
-    if let Some(result) = modelweightvis::run_live(&model_args) {
+    if let Some(result) = modelweightvis::run_live(&model_args, &rt) {
         return result;
     }
     // `register_all` registers the tensor-aware plugins and wires every parsed

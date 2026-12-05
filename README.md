@@ -108,12 +108,11 @@ Override the bundled probe text with `--probe-text "…"`, `--probe-file <path>`
 `--live MODEL` runs a local dense model token by token and lights up a rendered viewer by how much each block of weights mattered for the token the model just chose.
 
 ```sh
-modelweightvis /path/to/Qwen3-0.6B --out ./qwen3-viewer              # render once (unquantized checkpoint)
-modelweightvis --live Qwen/Qwen3-0.6B --live-viewer ./qwen3-viewer   # then light it up
-# open http://127.0.0.1:8765/ and type a prompt
+modelweightvis --live Qwen/Qwen3-0.6B
+# the viewer opens at http://127.0.0.1:8765/; type a prompt
 ```
 
-MODEL is a checkpoint directory, or `org/name` (or `hf://org/name`) that is already in the local Hugging Face cache; nothing is downloaded. Supported: `LlamaForCausalLM`, `MistralForCausalLM`, `Qwen2ForCausalLM`, `Qwen3ForCausalLM` with unquantized safetensors. Render the viewer from the same checkpoint: the overlay finds each tensor's rectangle in `labels.json` by name.
+MODEL is a checkpoint directory, or `org/name` (or `hf://org/name`) that is already in the local Hugging Face cache; nothing is downloaded. Supported: `LlamaForCausalLM`, `MistralForCausalLM`, `Qwen2ForCausalLM`, `Qwen3ForCausalLM` with unquantized safetensors. The viewer is the usual browser viewer, rendered from MODEL into the system temp dir on first use (about a minute and 0.8 GB for Qwen3-0.6B) and reused while the checkpoint's files and the binary are unchanged; a new render of a checkpoint replaces its old one. To use a viewer you rendered yourself, pass `--live-viewer DIR` (a `modelweightvis MODEL --out DIR` render of the same checkpoint: the overlay finds each tensor's rectangle in `labels.json` by name). `--live-no-open` skips opening the browser.
 
 **What lights up.** For every token, one backward pass gives each weight's first-order importance `W_ij · x_j · δ_i`: its input `x_j`, times the sensitivity `δ_i = ∂target/∂output_i`, with `target = logit(chosen) − logit(runner-up)`. That is the predicted change in the target if the weight were zeroed. Nothing is trained and the generated text is unchanged. Each tensor is summed into display bins (about 32 canvas pixels per bin, `--live-bin-px`), so a bin's value is the net effect of zeroing that block.
 

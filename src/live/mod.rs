@@ -23,6 +23,7 @@ pub mod server;
 pub mod session;
 pub mod step;
 pub mod text;
+mod viewer;
 
 pub use session::{run, Calibration, LiveOpts};
 
