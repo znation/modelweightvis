@@ -1,5 +1,6 @@
 //! The model the live session drives one token at a time: candle autograd on
-//! any device, or the fused Metal kernels on Apple GPUs.
+//! any device, the fused Metal kernels on Apple GPUs, or the WebGPU kernels
+//! (through wgpu) on any GPU.
 
 use std::path::Path;
 
@@ -117,6 +118,45 @@ impl Engine for super::metal::MetalEngine {
     fn label(&self) -> &'static str {
         "Metal kernels"
     }
+}
+
+impl Engine for live_engine::gpu::WgpuEngine {
+    fn cfg(&self) -> &LiveConfig {
+        self.cfg()
+    }
+
+    fn specs(&self) -> &[TensorBins] {
+        self.specs()
+    }
+
+    fn reset(&mut self) {
+        self.reset()
+    }
+
+    #[cfg(test)]
+    fn prefill(&mut self, ids: &[u32]) -> Result<()> {
+        self.prefill_sync(ids).map_err(wgpu_err)
+    }
+
+    fn step(&mut self, token: u32, choice: Choice) -> Result<StepOut> {
+        self.step_sync(token, choice).map_err(wgpu_err)
+    }
+
+    fn set_profile(&mut self, on: bool) {
+        self.profile = on;
+    }
+
+    fn phase_ms(&self) -> [f64; 3] {
+        self.phase_ms
+    }
+
+    fn label(&self) -> &'static str {
+        "WebGPU kernels"
+    }
+}
+
+fn wgpu_err(e: anyhow::Error) -> candle_core::Error {
+    candle_core::Error::Msg(format!("live wgpu: {e:#}"))
 }
 
 /// The fastest engine for `device`: the Metal kernels on a Metal device

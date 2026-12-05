@@ -2,7 +2,6 @@
 //! each prompt token by token, publishing one frame per token at the pace the
 //! viewer sets.
 
-use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender};
@@ -20,6 +19,7 @@ use super::server::{serve, Hub, Mode, Pace, Prompt, Shared};
 use super::step::{Choice, Rng, StepOut};
 use super::text::{Detok, TextCodec};
 use super::viewer;
+use live_engine::labels;
 
 /// Text the default calibration baseline is measured on (shared with `--probe`).
 const DEFAULT_CALIBRATION: &str = include_str!("../probe/probe_default.txt");
@@ -51,6 +51,10 @@ pub struct LiveOpts {
     pub cpu: bool,
     /// Open the viewer in the default browser once it is served.
     pub open: bool,
+    /// Write a browser live view here instead of serving (see [`super::bundle`]).
+    pub out: Option<PathBuf>,
+    /// Deploy the browser live view to this Space.
+    pub space: Option<String>,
 }
 
 /// `rt` runs the viewer render when `opts.viewer` is `None`.
@@ -85,85 +89,16 @@ pub fn run(opts: LiveOpts, rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
         open_browser(&url);
     }
     let hub = &shared.hub;
-    let model_name = opts.name.clone();
-    hub.publish(
-        "status",
-        &json!({"state": "loading", "detail": format!("loading {model_name}")}),
-    );
-
-    let device = pick_device(opts.cpu);
-    let t0 = Instant::now();
-    let bboxes = load_bboxes(&viewer);
-    let mut engine = engine::open(&opts.model, &device, |name, rows, cols, sparse| {
-        choose_bins(rows, cols, bbox_for(&bboxes, name), opts.bin_px, sparse)
-    })?;
-    let text = TextCodec::load(&opts.model)?;
-    let stop = text.stop_ids(&engine.cfg().eos_ids);
-    let sizes: Vec<usize> = engine.specs().iter().map(|s| s.len()).collect();
-    let unplaced: Vec<&str> = engine
-        .specs()
-        .iter()
-        .filter(|s| bbox_for(&bboxes, &s.name).is_none())
-        .map(|s| s.name.as_str())
-        .collect();
-    if !unplaced.is_empty() {
-        log::warn!(
-            "live: {} tensors have no rectangle in labels.json (first: {})",
-            unplaced.len(),
-            unplaced[0]
-        );
-    }
-    eprintln!(
-        "[live] {} on {device:?} ({}) in {:.1}s: {} tensors, {} display bins per frame",
-        engine.cfg().architecture,
-        engine.label(),
-        t0.elapsed().as_secs_f64(),
-        sizes.len(),
-        sizes.iter().sum::<usize>()
-    );
-
-    let (baseline, calibrated) = match &opts.calibration {
-        Calibration::Off => (None, 0),
-        source => {
-            let body = match source {
-                Calibration::File(p) => std::fs::read_to_string(p)
-                    .with_context(|| format!("reading {}", p.display()))?,
-                _ => DEFAULT_CALIBRATION.to_string(),
-            };
-            hub.publish(
-                "status",
-                &json!({"state": "calibrating", "detail": "measuring each bin's baseline"}),
-            );
-            let t0 = Instant::now();
-            let (mean, n) = calibrate(engine.as_mut(), &text.encode(&body)?, hub)?;
-            if n == 0 {
-                // An all-zero baseline would light every bin at full brightness.
-                bail!(
-                    "the calibration text has fewer than 2 tokens; pass a longer \
-                     --live-calibration file, or --live-no-calibration"
-                );
-            }
-            eprintln!(
-                "[live] calibrated on {n} tokens in {:.1}s",
-                t0.elapsed().as_secs_f64()
-            );
-            (Some(mean), n)
-        }
+    let status = |state: &str, detail: String| {
+        hub.publish("status", &json!({"state": state, "detail": detail}));
     };
-    let tensors: Vec<_> = engine
-        .specs()
-        .iter()
-        .map(|s| json!({"name": s.name, "kind": format!("{:?}", s.kind), "rows": s.rows, "cols": s.cols, "rb": s.rb, "cb": s.cb}))
-        .collect();
-    let baseline_b64 = baseline
-        .map(|b: Vec<f32>| base64(&b.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()));
-    let meta = json!({
-        "model": model_name,
-        "target": "logit(chosen) - logit(runner-up)",
-        "tensors": tensors,
-        "baseline": baseline_b64,
-        "calibration_tokens": calibrated,
-    });
+    let Prepared {
+        mut engine,
+        text,
+        sizes,
+        meta,
+    } = prepare(&opts, &viewer, &status)?;
+    let stop = text.stop_ids(&engine.cfg().eos_ids);
     *shared.meta.lock().unwrap_or_else(|e| e.into_inner()) =
         Some(Arc::new(meta.to_string().into_bytes()));
     hub.publish(
@@ -203,6 +138,108 @@ pub fn run(opts: LiveOpts, rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A loaded, calibrated model and the session metadata the viewer reads.
+pub(super) struct Prepared {
+    pub engine: Box<dyn Engine>,
+    pub text: TextCodec,
+    /// Bins per tensor, in step order.
+    pub sizes: Vec<usize>,
+    pub meta: serde_json::Value,
+}
+
+/// Load `opts.model` with bins sized for the rendered `viewer`, then measure
+/// the calibration baseline; `status(state, detail)` reports progress.
+pub(super) fn prepare(
+    opts: &LiveOpts,
+    viewer: &Path,
+    status: &dyn Fn(&str, String),
+) -> anyhow::Result<Prepared> {
+    let model_name = opts.name.clone();
+    status("loading", format!("loading {model_name}"));
+
+    let device = pick_device(opts.cpu);
+    let t0 = Instant::now();
+    let bboxes = labels::bboxes(&std::fs::read(viewer.join("labels.json")).unwrap_or_default());
+    let mut engine = engine::open(&opts.model, &device, |name, rows, cols, sparse| {
+        choose_bins(
+            rows,
+            cols,
+            labels::bbox_for(&bboxes, name),
+            opts.bin_px,
+            sparse,
+        )
+    })?;
+    let text = TextCodec::load(&opts.model)?;
+    let sizes: Vec<usize> = engine.specs().iter().map(|s| s.len()).collect();
+    let unplaced: Vec<&str> = engine
+        .specs()
+        .iter()
+        .filter(|s| labels::bbox_for(&bboxes, &s.name).is_none())
+        .map(|s| s.name.as_str())
+        .collect();
+    if !unplaced.is_empty() {
+        log::warn!(
+            "live: {} tensors have no rectangle in labels.json (first: {})",
+            unplaced.len(),
+            unplaced[0]
+        );
+    }
+    eprintln!(
+        "[live] {} on {device:?} ({}) in {:.1}s: {} tensors, {} display bins per frame",
+        engine.cfg().architecture,
+        engine.label(),
+        t0.elapsed().as_secs_f64(),
+        sizes.len(),
+        sizes.iter().sum::<usize>()
+    );
+
+    let (baseline, calibrated) = match &opts.calibration {
+        Calibration::Off => (None, 0),
+        source => {
+            let body = match source {
+                Calibration::File(p) => std::fs::read_to_string(p)
+                    .with_context(|| format!("reading {}", p.display()))?,
+                _ => DEFAULT_CALIBRATION.to_string(),
+            };
+            status("calibrating", "measuring each bin's baseline".into());
+            let t0 = Instant::now();
+            let (mean, n) = calibrate(engine.as_mut(), &text.encode(&body)?, status)?;
+            if n == 0 {
+                // An all-zero baseline would light every bin at full brightness.
+                bail!(
+                    "the calibration text has fewer than 2 tokens; pass a longer \
+                     --live-calibration file, or --live-no-calibration"
+                );
+            }
+            eprintln!(
+                "[live] calibrated on {n} tokens in {:.1}s",
+                t0.elapsed().as_secs_f64()
+            );
+            (Some(mean), n)
+        }
+    };
+    let tensors: Vec<_> = engine
+        .specs()
+        .iter()
+        .map(|s| json!({"name": s.name, "kind": format!("{:?}", s.kind), "rows": s.rows, "cols": s.cols, "rb": s.rb, "cb": s.cb}))
+        .collect();
+    let baseline_b64 = baseline
+        .map(|b: Vec<f32>| base64(&b.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()));
+    let meta = json!({
+        "model": model_name,
+        "target": "logit(chosen) - logit(runner-up)",
+        "tensors": tensors,
+        "baseline": baseline_b64,
+        "calibration_tokens": calibrated,
+    });
+    Ok(Prepared {
+        engine,
+        text,
+        sizes,
+        meta,
+    })
+}
+
 /// Open `url` in the default browser; a failure only costs the convenience.
 fn open_browser(url: &str) {
     let mut cmd = if cfg!(target_os = "macos") {
@@ -239,7 +276,11 @@ fn pick_device(cpu: bool) -> Device {
 }
 
 /// Mean |bin| over teacher-forced reading of `ids` (at most [`CALIBRATION_TOKENS`] steps).
-fn calibrate(engine: &mut dyn Engine, ids: &[u32], hub: &Hub) -> anyhow::Result<(Vec<f32>, usize)> {
+fn calibrate(
+    engine: &mut dyn Engine,
+    ids: &[u32],
+    status: &dyn Fn(&str, String),
+) -> anyhow::Result<(Vec<f32>, usize)> {
     let ids = &ids[..ids.len().min(CALIBRATION_TOKENS + 1)];
     let mut acc = vec![0f64; engine.total_bins()];
     engine.reset();
@@ -250,10 +291,7 @@ fn calibrate(engine: &mut dyn Engine, ids: &[u32], hub: &Hub) -> anyhow::Result<
             *a += v.abs() as f64;
         }
         if t % 50 == 49 {
-            hub.publish(
-                "status",
-                &json!({"state": "calibrating", "detail": format!("{}/{steps} tokens", t + 1)}),
-            );
+            status("calibrating", format!("{}/{steps} tokens", t + 1));
         }
     }
     let n = steps.max(1) as f64;
@@ -302,7 +340,7 @@ struct Viewers<'a> {
     epoch: u64,
     mode: Mode,
     text: &'a TextCodec,
-    detok: Detok<'a>,
+    detok: Detok,
     rate: Rate,
     last: Option<Instant>,
     frames: SyncSender<Frame>,
@@ -310,7 +348,10 @@ struct Viewers<'a> {
 
 impl Feed for Viewers<'_> {
     fn start(&mut self, ids: &[u32]) {
-        let tokens: Vec<String> = ids.iter().map(|&id| self.detok.push(id)).collect();
+        let tokens: Vec<String> = ids
+            .iter()
+            .map(|&id| self.detok.push(self.text, id))
+            .collect();
         let markers: Vec<usize> = (0..ids.len())
             .filter(|&i| self.text.is_marker(ids[i]))
             .collect();
@@ -327,7 +368,7 @@ impl Feed for Viewers<'_> {
     fn frame(&mut self, pos: usize, out: StepOut, generated: bool) {
         let frame = Frame {
             pos,
-            token: generated.then(|| self.detok.push(out.next)),
+            token: generated.then(|| self.detok.push(self.text, out.next)),
             marker: self.text.is_marker(out.next),
             chose: self.text.token_text(out.next),
             runner_up: self.text.token_text(out.runner_up),
@@ -384,7 +425,7 @@ fn run_prompt(
             epoch: prompt.epoch,
             mode: prompt.mode,
             text,
-            detok: Detok::new(text),
+            detok: Detok::default(),
             rate: Rate::default(),
             last: None,
             frames: tx,
@@ -514,73 +555,6 @@ impl Rate {
     }
 }
 
-/// Tensor name → (width, height) in canvas pixels, from the viewer's `labels.json`
-/// (a list of files, `{files: [...]}`, or `{scenes: [{files: [...]}]}`).
-fn load_bboxes(viewer: &Path) -> HashMap<String, (f64, f64)> {
-    let Ok(bytes) = std::fs::read(viewer.join("labels.json")) else {
-        return HashMap::new();
-    };
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return HashMap::new();
-    };
-    let mut files: Vec<&serde_json::Value> = Vec::new();
-    match &v {
-        serde_json::Value::Array(a) => files.extend(a),
-        serde_json::Value::Object(o) => {
-            if let Some(a) = o.get("files").and_then(|f| f.as_array()) {
-                files.extend(a);
-            }
-            for scene in o
-                .get("scenes")
-                .and_then(|s| s.as_array())
-                .into_iter()
-                .flatten()
-            {
-                files.extend(
-                    scene
-                        .get("files")
-                        .and_then(|f| f.as_array())
-                        .into_iter()
-                        .flatten(),
-                );
-            }
-        }
-        _ => {}
-    }
-    files
-        .into_iter()
-        .filter_map(|f| {
-            let name = f.get("name")?.as_str()?;
-            let b: Vec<f64> = f
-                .get("bbox")?
-                .as_array()?
-                .iter()
-                .filter_map(|x| x.as_f64())
-                .collect();
-            (b.len() == 4).then(|| {
-                (
-                    name.to_string(),
-                    ((b[2] - b[0]).max(1.0), (b[3] - b[1]).max(1.0)),
-                )
-            })
-        })
-        .collect()
-}
-
-/// A tensor's rectangle; a tied `lm_head.weight` is drawn on the embedding's.
-fn bbox_for(bboxes: &HashMap<String, (f64, f64)>, name: &str) -> Option<(f64, f64)> {
-    bboxes.get(name).copied().or_else(|| {
-        (name == "lm_head.weight")
-            .then(|| {
-                bboxes
-                    .iter()
-                    .find(|(k, _)| k.ends_with("embed_tokens.weight"))
-                    .map(|(_, v)| *v)
-            })
-            .flatten()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -649,6 +623,8 @@ mod tests {
             calibration: Calibration::Off,
             cpu: true,
             open: false,
+            out: None,
+            space: None,
         };
         let prompt = Prompt {
             mode,
@@ -693,25 +669,5 @@ mod tests {
         let (done, rec) = run(Mode::Read, "hello world hello world", 2);
         assert!(!done);
         assert_eq!(rec.frames.len(), 2);
-    }
-
-    #[test]
-    fn bboxes_from_every_labels_shape_and_lm_head_fallback() {
-        let dir = tempfile::tempdir().unwrap();
-        let write = |s: &str| std::fs::write(dir.path().join("labels.json"), s).unwrap();
-        write(
-            r#"[{"name":"a","bbox":[0,0,10,20]},{"name":"model.embed_tokens.weight","bbox":[5,5,105,55]}]"#,
-        );
-        let b = load_bboxes(dir.path());
-        assert_eq!(b["a"], (10.0, 20.0));
-        assert_eq!(bbox_for(&b, "lm_head.weight"), Some((100.0, 50.0)));
-        write(
-            r#"{"scenes":[{"files":[{"name":"x","bbox":[0,0,4,4]}]}],"files":[{"name":"y","bbox":[1,1,2,9]}]}"#,
-        );
-        let b = load_bboxes(dir.path());
-        assert_eq!((b["x"], b["y"]), ((4.0, 4.0), (1.0, 8.0)));
-        assert_eq!(bbox_for(&b, "missing"), None);
-        write("not json");
-        assert!(load_bboxes(dir.path()).is_empty());
     }
 }

@@ -12,8 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::bail;
 
 pub mod bins;
-pub mod codec;
-pub mod config;
+mod bundle;
 pub mod engine;
 mod fixed_matmul;
 #[cfg(target_os = "macos")]
@@ -22,10 +21,32 @@ pub mod model;
 pub mod server;
 pub mod session;
 pub mod step;
-pub mod text;
 mod viewer;
 
-pub use session::{run, Calibration, LiveOpts};
+// Shared with the browser build (see `live-engine/`).
+pub use live_engine::{codec, config};
+
+pub mod text {
+    pub use live_engine::text::*;
+
+    /// A word-level codec (see [`live_engine::text::test_tokenizer_json`]).
+    #[cfg(test)]
+    pub(crate) fn test_codec(_dir: &std::path::Path, chatml: bool) -> TextCodec {
+        TextCodec::from_bytes(test_tokenizer_json(chatml).as_bytes()).unwrap()
+    }
+}
+
+pub use session::{Calibration, LiveOpts};
+
+/// Serve the live view, or with `--live-out` / `--live-space` write (and
+/// deploy) one that runs in the browser.
+pub fn run(opts: LiveOpts, rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
+    if opts.out.is_some() || opts.space.is_some() {
+        bundle::run(&opts, rt)
+    } else {
+        session::run(opts, rt)
+    }
+}
 
 /// `--live MODEL` → checkpoint directory: MODEL itself if it is a directory,
 /// else `org/name` (or `hf://org/name`) looked up in the local Hugging Face
@@ -69,6 +90,8 @@ pub fn resolve_model_dir(spec: &str) -> anyhow::Result<PathBuf> {
 }
 
 #[cfg(test)]
+mod gpu_tests;
+#[cfg(test)]
 mod grad_check;
 
 #[cfg(test)]
@@ -84,8 +107,8 @@ mod speed {
 
     /// Times instrumented decode steps on a real checkpoint. Not run by default:
     /// `LIVE_MODEL_DIR=/path/to/Qwen3-0.6B cargo test --release live::speed -- --ignored --nocapture`
-    /// (`LIVE_PROFILE=1` for per-phase times, `LIVE_ENGINE=candle` for the candle
-    /// path, `LIVE_CONTEXT=n` to time steps after `n` tokens of context).
+    /// (`LIVE_PROFILE=1` for per-phase times, `LIVE_ENGINE=candle` or `wgpu` for
+    /// those engines, `LIVE_CONTEXT=n` to time steps after `n` tokens of context).
     #[test]
     #[ignore]
     fn step_speed() {
@@ -98,12 +121,13 @@ mod speed {
         let dev = Device::Cpu;
         let bins_for = |_: &str, r, c, sparse| choose_bins(r, c, None, 32, sparse);
         let t0 = Instant::now();
-        let mut engine: Box<dyn Engine> = if std::env::var("LIVE_ENGINE").as_deref() == Ok("candle")
-        {
-            let model = DenseModel::load(dir, &dev).unwrap();
-            Box::new(CandleEngine::new(Stepper::new(model, bins_for)))
-        } else {
-            engine::open(dir, &dev, bins_for).unwrap()
+        let mut engine: Box<dyn Engine> = match std::env::var("LIVE_ENGINE").as_deref() {
+            Ok("candle") => {
+                let model = DenseModel::load(dir, &dev).unwrap();
+                Box::new(CandleEngine::new(Stepper::new(model, bins_for)))
+            }
+            Ok("wgpu") => Box::new(live_engine::gpu::WgpuEngine::load_dir(dir, bins_for).unwrap()),
+            _ => engine::open(dir, &dev, bins_for).unwrap(),
         };
         println!(
             "load: {:.1}s on {dev:?} ({}); {} tensors, {} bins",

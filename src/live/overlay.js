@@ -1,7 +1,8 @@
 // Live importance overlay for a modelweightvis viewer.
 //
-// Injected into the rendered index.html by the live server (src/live/server.rs).
-// Subscribes to its Server-Sent Events, keeps a smoothed per-bin importance
+// Injected into the rendered index.html by the live server (src/live/server.rs),
+// or loaded by live-engine/web/live.js when the model runs in this page.
+// Subscribes to the session's events through a transport (below), keeps a smoothed per-bin importance
 // state for every tensor, and paints it over the Leaflet tile map:
 //   brightness = how far the smoothed |importance| sits above that bin's
 //                baseline (calibration mean), on a log scale;
@@ -19,6 +20,40 @@
     console.error('[live] no Leaflet map on this page; overlay disabled');
     return;
   }
+
+  // ---------- transport ----------
+  // How the overlay talks to the session: meta() resolves with the session
+  // metadata once the model is ready; subscribe() takes a handler per event
+  // (token, frame, status, prompt, pace); prompt() and pace() send requests.
+  // live.js sets window.liveTransport when the model runs in this page;
+  // otherwise it is the live server, over HTTP and Server-Sent Events.
+  function serverTransport() {
+    function post(path, body) {
+      return fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body) }).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); });
+    }
+    return {
+      // The server answers meta only after loading + calibrating; poll until then.
+      meta: function () {
+        return new Promise(function (resolve) {
+          (function poll() {
+            fetch('live/meta').then(function (r) { if (!r.ok) throw new Error(); return r.json(); })
+              .then(resolve, function () { setTimeout(poll, 1500); });
+          })();
+        });
+      },
+      subscribe: function (on) {
+        var es = new EventSource('live/stream');
+        Object.keys(on).forEach(function (ev) {
+          es.addEventListener(ev, function (e) { on[ev](JSON.parse(e.data)); });
+        });
+        es.onerror = function () { setStat('disconnected (retrying)'); };
+      },
+      prompt: function (text, mode) { return post('live/prompt', { text: text, mode: mode }); },
+      pace: function (body) { return post('live/pace', body); },
+    };
+  }
+  var transport = window.liveTransport || serverTransport();
 
   var CODES_PER_OCTAVE = 8;
   var POW = new Float32Array(128);
@@ -160,10 +195,7 @@
   function send(mode) {
     var v = ta.value;
     if (!v.trim()) return;
-    fetch('live/prompt', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: v, mode: mode }) })
-      .then(function (r) { if (!r.ok) setStat('prompt rejected: HTTP ' + r.status); })
-      .catch(function (e) { setStat('prompt failed: ' + e); });
+    transport.prompt(v, mode).catch(function (e) { setStat('prompt rejected: ' + e.message); });
   }
   bGen.addEventListener('click', function () { send('generate'); });
   bRead.addEventListener('click', function () { send('read'); });
@@ -171,8 +203,7 @@
   var paused = false;
   function rateLabel(r) { return r > 0 ? r + ' tok/s' : 'max'; }
   function pace(body) {
-    fetch('live/pace', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-      .catch(function (e) { setStat('pace failed: ' + e); });
+    transport.pace(body).catch(function (e) { setStat('pace failed: ' + e.message); });
   }
   paceIn.addEventListener('input', function () { paceVal.textContent = rateLabel(RATES[+paceIn.value]); });
   paceIn.addEventListener('change', function () { pace({ rate: RATES[+paceIn.value] }); });
@@ -253,7 +284,9 @@
   // A new text restarts the averages; the first frames get larger steps
   // (1/n for the n-th) so its first picture is not drowned in zeros.
   function onFrame(fr) {
-    var q = new Int8Array(b64bytes(fr.data).buffer);
+    if (!tensors.length) return;  // before init
+    // In this page the codes come as an Int8Array; from the server, as base64.
+    var q = fr.codes || new Int8Array(b64bytes(fr.data).buffer);
     since++;
     var a = Math.max(1 / cfg.tau, 1 / since), aBase = 1 / 400;
     for (var ti = 0; ti < tensors.length; ti++) {
@@ -334,6 +367,7 @@
   }
 
   function onPrompt(p) {
+    if (!tensors.length) return;
     toks = []; tw = []; sw = []; live = []; inLive = []; aRef = 1; since = 0; cur = -1;
     text.textContent = '';
     var marks = {};
@@ -351,6 +385,7 @@
 
   // A step read the token at tk.pos and chose the one after it (token j).
   function onToken(tk) {
+    if (!tensors.length) return;
     var j = tk.pos + 1;
     if (tk.token != null && j === toks.length) addToken(tk.token, tk.marker);
     showDecision(tk);
@@ -498,24 +533,21 @@
   }
 
   function start() {
-    Promise.all([
-      fetch('live/meta').then(function (r) { if (!r.ok) throw new Error('meta HTTP ' + r.status); return r.json(); }),
-      fetch('labels.json').then(function (r) { return r.json(); }),
-    ]).then(function (res) {
-      init(res[0], res[1]);
-      var es = new EventSource('live/stream');
-      es.addEventListener('token', function (e) { onToken(JSON.parse(e.data)); });
-      es.addEventListener('frame', function (e) { onFrame(JSON.parse(e.data)); });
-      es.addEventListener('status', function (e) { var s = JSON.parse(e.data); setStat(s.state + (s.detail ? ': ' + s.detail : '')); });
-      es.addEventListener('prompt', function (e) { onPrompt(JSON.parse(e.data)); });
-      es.addEventListener('pace', function (e) { onPace(JSON.parse(e.data)); });
-      es.onerror = function () { setStat('disconnected (retrying)'); };
-      requestAnimationFrame(draw);
-    }).catch(function () {
-      // The tap serves meta only after loading + calibrating; poll until then.
-      setStat('waiting for the tap (loading / calibrating)…');
-      setTimeout(start, 1500);
+    // Status first, so loading progress shows while the model gets ready.
+    setStat('waiting for the model (loading / calibrating)…');
+    transport.subscribe({
+      token: onToken,
+      frame: onFrame,
+      status: function (s) { setStat(s.state + (s.detail ? ': ' + s.detail : '')); },
+      prompt: onPrompt,
+      pace: onPace,
     });
+    Promise.all([transport.meta(), fetch('labels.json').then(function (r) { return r.json(); })])
+      .then(function (res) {
+        init(res[0], res[1]);
+        requestAnimationFrame(draw);
+      })
+      .catch(function (e) { setStat('error: ' + e.message); });
   }
   start();
 })();

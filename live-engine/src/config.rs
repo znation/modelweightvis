@@ -12,7 +12,8 @@ use std::path::Path;
 use anyhow::{bail, Context};
 use serde::Deserialize;
 
-use super::model::MAX_POSITIONS;
+/// Positions the RoPE tables cover. Generation and reading stop before this.
+pub const MAX_POSITIONS: usize = 16_384;
 
 /// Dense decoder geometry. Covers the Llama / Mistral / Qwen2 / Qwen3 family,
 /// which differ in which projections have biases, per-head Q/K RMSNorm

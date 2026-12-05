@@ -58,7 +58,7 @@ pub fn cached(model: &Path, title: &str, rt: &Runtime) -> anyhow::Result<PathBuf
 }
 
 /// `modelweightvis MODEL --out OUT --title TITLE`, in process.
-fn render(model: &Path, title: &str, out: &Path, rt: &Runtime) -> anyhow::Result<()> {
+pub(super) fn render(model: &Path, title: &str, out: &Path, rt: &Runtime) -> anyhow::Result<()> {
     let argv: [OsString; 6] = [
         "modelweightvis".into(),
         model.into(),
@@ -73,7 +73,7 @@ fn render(model: &Path, title: &str, out: &Path, rt: &Runtime) -> anyhow::Result
     rt.block_on(arbvis::run(args.into_arbvis_args(), registry))
 }
 
-fn is_viewer(dir: &Path) -> bool {
+pub(super) fn is_viewer(dir: &Path) -> bool {
     dir.join("index.html").is_file() && dir.join("labels.json").is_file()
 }
 

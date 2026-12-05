@@ -373,6 +373,31 @@ pub struct ModelArgs {
     /// Don't open the viewer in the browser.
     #[arg(long, group = "live_flags", help_heading = "Live view")]
     pub live_no_open: bool,
+
+    /// Write a live view that runs the model in the browser, on WebGPU,
+    /// instead of serving one: the rendered viewer plus `live/` (the engine
+    /// as WebAssembly and the calibration baseline). The page streams the
+    /// weights from the Hugging Face Hub, so MODEL must be a public `org/name`
+    /// in the local Hugging Face cache; its revision is pinned.
+    #[arg(
+        long,
+        value_name = "DIR",
+        group = "live_flags",
+        conflicts_with = "live_viewer",
+        help_heading = "Live view"
+    )]
+    pub live_out: Option<PathBuf>,
+
+    /// Deploy that browser live view to a Hugging Face Space (namespace/repo),
+    /// from `--live-out` or a temporary directory.
+    #[arg(
+        long,
+        value_name = "SPACE",
+        group = "live_flags",
+        conflicts_with = "live_viewer",
+        help_heading = "Live view"
+    )]
+    pub live_space: Option<String>,
 }
 
 impl ModelArgs {
@@ -426,6 +451,8 @@ impl ModelArgs {
             calibration,
             cpu: self.live_cpu,
             open: !self.live_no_open,
+            out: self.live_out.clone(),
+            space: self.live_space.clone(),
         }))
     }
 }
@@ -509,6 +536,20 @@ mod tests {
             );
         }
         assert!(parse(["--live", m, "--live-viewer", "v", "--live-bin-px", "0"]).is_err());
+        let o = parse(["--live", m, "--live-out", "o", "--live-space", "u/s"])
+            .unwrap()
+            .live_opts()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (o.out.as_deref(), o.space.as_deref()),
+            (Some(Path::new("o")), Some("u/s"))
+        );
+        assert!(
+            parse(["--live", m, "--live-out", "o", "--live-viewer", "v"]).is_err(),
+            "a browser bundle renders its own viewer"
+        );
+        assert!(parse(["--live-out", "o", "hf://x/y"]).is_err());
         let missing = parse(["--live", "no/such-model-here"]).unwrap();
         assert!(missing.live_opts().unwrap().is_err());
     }

@@ -21,8 +21,8 @@ use super::config::LiveConfig;
 use super::fixed_matmul::fixed_matmul;
 use crate::probe::common::rms_norm;
 
-/// Positions the RoPE tables cover. Generation and reading stop before this.
-pub const MAX_POSITIONS: usize = 16_384;
+pub use live_engine::config::MAX_POSITIONS;
+pub use live_engine::shapes::{tap_shapes, TAPS_PER_LAYER};
 
 /// One linear layer with its zero `Var` gradient probe.
 pub struct Tap {
@@ -116,24 +116,6 @@ pub struct DenseModel {
     inv_freq: Vec<f64>,
     cos: Tensor,
     sin: Tensor,
-}
-
-/// Taps per transformer layer: q, k, v, o, gate, up, down.
-pub const TAPS_PER_LAYER: usize = 7;
-
-/// One layer's linear layers in tap order: (module path, out, in, has bias).
-pub fn tap_shapes(cfg: &LiveConfig) -> [(&'static str, usize, usize, bool); TAPS_PER_LAYER] {
-    let (h, b, m) = (cfg.hidden, cfg.attention_bias, cfg.mlp_bias);
-    let (q_dim, kv_dim) = (cfg.n_heads * cfg.head_dim, cfg.n_kv_heads * cfg.head_dim);
-    [
-        ("self_attn.q_proj", q_dim, h, b),
-        ("self_attn.k_proj", kv_dim, h, b),
-        ("self_attn.v_proj", kv_dim, h, b),
-        ("self_attn.o_proj", h, q_dim, cfg.o_bias),
-        ("mlp.gate_proj", cfg.intermediate, h, m),
-        ("mlp.up_proj", cfg.intermediate, h, m),
-        ("mlp.down_proj", h, cfg.intermediate, m),
-    ]
 }
 
 impl DenseModel {
@@ -384,18 +366,8 @@ fn rope_tables(inv_freq: &[f64], dev: &Device) -> Result<(Tensor, Tensor)> {
 pub fn weight_files(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let index = dir.join("model.safetensors.index.json");
     if index.exists() {
-        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&index)?)?;
-        let map = v["weight_map"]
-            .as_object()
-            .context("index has no weight_map")?;
-        let mut files: Vec<PathBuf> = map
-            .values()
-            .filter_map(|f| f.as_str())
-            .map(|f| dir.join(f))
-            .collect();
-        files.sort();
-        files.dedup();
-        return Ok(files);
+        let names = live_engine::shapes::shard_names(&std::fs::read(&index)?)?;
+        return Ok(names.iter().map(|f| dir.join(f)).collect());
     }
     let single = dir.join("model.safetensors");
     anyhow::ensure!(
