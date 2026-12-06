@@ -127,7 +127,7 @@ mod speed {
                 Box::new(CandleEngine::new(Stepper::new(model, bins_for)))
             }
             Ok("wgpu") => Box::new(live_engine::gpu::WgpuEngine::load_dir(dir, bins_for).unwrap()),
-            _ => engine::open(dir, &dev, bins_for).unwrap(),
+            _ => engine::open(dir, &dev, bins_for, &mut |_, _| {}).unwrap(),
         };
         println!(
             "load: {:.1}s on {dev:?} ({}); {} tensors, {} bins",

@@ -1,6 +1,7 @@
-// Backward of rms_norm: v = r w gy - x r^3 / n sum(w gy x), with
-// r = 1 / sqrt(mean(x^2) + eps); gx = v, or gx += v when acc.
-// P: n, eps, acc. One workgroup.
+// Backward of rms_norm, per group of n elements (workgroup g):
+// v = r w gy - x r^3 / n sum(w gy x), with r = 1 / sqrt(mean(x^2) + eps);
+// gx = v, or gx += v when acc. P: n, eps, acc, wstride (see rms_norm).
+// One workgroup per group.
 
 const WG: u32 = 256u;
 
@@ -10,14 +11,16 @@ const WG: u32 = 256u;
 @group(0) @binding(3) var<storage, read_write> gx: array<f32>;
 
 @compute @workgroup_size(WG)
-fn main(@builtin(local_invocation_index) tid: u32) {
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
     let n = p(0u);
+    let o = wid.x * n;
+    let wo = wid.x * p(3u);
     var ss = 0.0;
     var dt = 0.0;
     for (var i = tid; i < n; i += WG) {
-        let xi = x[i];
+        let xi = x[o + i];
         ss += xi * xi;
-        dt += w[i] * gy[i] * xi;
+        dt += w[wo + i] * gy[o + i] * xi;
     }
     ss = wg_sum(ss, tid);
     dt = wg_sum(dt, tid);
@@ -25,7 +28,7 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     let c = r * r * r / f32(n) * dt;
     let acc = p(2u) != 0u;
     for (var i = tid; i < n; i += WG) {
-        let v = r * w[i] * gy[i] - c * x[i];
-        gx[i] = select(v, gx[i] + v, acc);
+        let v = r * w[wo + i] * gy[o + i] - c * x[o + i];
+        gx[o + i] = select(v, gx[o + i] + v, acc);
     }
 }

@@ -1,7 +1,8 @@
 //! Localhost HTTP server for the live view, on the standard library: serves the
 //! rendered viewer with `overlay.js` injected, the session metadata, a
 //! Server-Sent Events frame stream, and accepts prompts and playback controls.
-//! One thread per connection; bound to 127.0.0.1 only.
+//! One thread per connection; bound to 127.0.0.1, or with `--live-public`
+//! to every interface for a hosted Space (see [`Public`]).
 
 use std::io::{self, Read, Seek, Write};
 use std::net::{TcpListener, TcpStream};
@@ -9,6 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -27,7 +29,7 @@ const PING_EVERY: Duration = Duration::from_secs(15);
 const MIN_RATE: f64 = 0.1;
 const MAX_RATE: f64 = 1000.0;
 /// Events whose latest copy is replayed to viewers that connect later.
-const REPLAYED: [&str; 2] = ["status", "pace"];
+const REPLAYED: [&str; 3] = ["status", "pace", "queue"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -41,8 +43,74 @@ pub enum Mode {
 pub struct Prompt {
     pub mode: Mode,
     pub text: String,
+    /// Generate with the model's thinking on (where it has a switch).
+    pub thinking: bool,
     /// From [`Pace::new_prompt`]: the prompt runs while it is the latest.
     pub epoch: u64,
+    /// Its place in a public server's queue (see [`Public`]); 0 locally.
+    pub id: u64,
+}
+
+/// A public server's prompt queue. Every visitor watches the one stream, so
+/// prompts wait their turn instead of replacing the one running, with
+/// limits: one waiting prompt per visitor (by client address), a length
+/// cap, and a queue cap. Pacing is each viewer's own (in `overlay.js`).
+pub struct Public {
+    pub max_chars: usize,
+    pub max_queue: usize,
+    queue: Mutex<PublicQueue>,
+}
+
+#[derive(Default)]
+struct PublicQueue {
+    next_id: u64,
+    /// Waiting prompts, oldest first: id and client.
+    waiting: VecDeque<(u64, String)>,
+}
+
+impl Public {
+    pub fn new(max_chars: usize, max_queue: usize) -> Self {
+        Self {
+            max_chars,
+            max_queue,
+            queue: Mutex::default(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, PublicQueue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queue a prompt from `client`: its id and the prompts ahead of it, or
+    /// why it is refused.
+    fn enqueue(&self, client: &str, text: &str) -> Result<(u64, usize), (u16, &'static str)> {
+        if text.chars().count() > self.max_chars {
+            return Err((413, "prompt too long"));
+        }
+        let mut q = self.lock();
+        if q.waiting.iter().any(|(_, c)| c == client) {
+            return Err((429, "you already have a prompt waiting"));
+        }
+        if q.waiting.len() >= self.max_queue {
+            return Err((503, "the queue is full; try again later"));
+        }
+        q.next_id += 1;
+        let id = q.next_id;
+        q.waiting.push_back((id, client.to_string()));
+        Ok((id, q.waiting.len() - 1))
+    }
+
+    /// The model loop took prompt `id`: it leaves the queue.
+    pub fn started(&self, id: u64, hub: &Hub) {
+        let mut q = self.lock();
+        q.waiting.retain(|&(i, _)| i != id);
+        hub.publish("queue", &self.queue_json(&q));
+    }
+
+    fn queue_json(&self, q: &PublicQueue) -> serde_json::Value {
+        let ids: Vec<u64> = q.waiting.iter().map(|&(i, _)| i).collect();
+        serde_json::json!({ "waiting": ids })
+    }
 }
 
 type Event = Arc<Vec<u8>>;
@@ -161,6 +229,12 @@ impl Pace {
         s.epoch
     }
 
+    /// The current prompt epoch (a public server's prompts share it: they
+    /// queue rather than replace each other).
+    pub fn epoch(&self) -> u64 {
+        self.lock().epoch
+    }
+
     pub fn is_current(&self, epoch: u64) -> bool {
         self.lock().epoch == epoch
     }
@@ -231,6 +305,8 @@ pub struct Shared {
     pub meta: Mutex<Option<Arc<Vec<u8>>>>,
     pub prompts: Mutex<Sender<Prompt>>,
     pub pace: Pace,
+    /// Set for `--live-public`.
+    pub public: Option<Public>,
 }
 
 /// Accept connections forever, one thread each.
@@ -268,22 +344,34 @@ impl Request {
 /// server; a POST must also come from its own origin, as JSON (which makes a
 /// browser ask first for any cross-origin request, and this server never
 /// agrees).
-fn refuse_foreign(req: &Request, port: u16) -> Option<(u16, &'static [u8])> {
+///
+/// A public server answers to any `Host` (it sits behind the Space's
+/// proxy), and a POST's `Origin` must name that same host.
+fn refuse_foreign(req: &Request, port: u16, public: bool) -> Option<(u16, &'static [u8])> {
     let ours = |authority: &str| {
         ["127.0.0.1", "localhost"]
             .iter()
             .any(|h| authority == format!("{h}:{port}") || (port == 80 && authority == *h))
     };
-    if req.header("host").is_some_and(|h| !ours(h)) {
+    if !public && req.header("host").is_some_and(|h| !ours(h)) {
         return Some((403, b"unknown Host"));
     }
     if req.method != "POST" {
         return None;
     }
-    if req
-        .header("origin")
-        .is_some_and(|o| !o.strip_prefix("http://").is_some_and(ours))
-    {
+    let same_origin = |o: &str| {
+        let authority = o
+            .strip_prefix("http://")
+            .or_else(|| o.strip_prefix("https://").filter(|_| public));
+        authority.is_some_and(|a| {
+            if public {
+                req.header("host") == Some(a)
+            } else {
+                ours(a)
+            }
+        })
+    };
+    if req.header("origin").is_some_and(|o| !same_origin(o)) {
         return Some((403, b"cross-origin request"));
     }
     let json = req.header("content-type").is_some_and(|t| {
@@ -297,12 +385,13 @@ fn refuse_foreign(req: &Request, port: u16) -> Option<(u16, &'static [u8])> {
 fn handle(mut s: TcpStream, sh: &Shared) -> io::Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
     let port = s.local_addr()?.port();
+    let peer = s.peer_addr()?.ip().to_string();
     let req = match read_request(&mut s) {
         Ok(Some(r)) => r,
         Ok(None) => return respond(&mut s, 413, "text/plain", b"request too large"),
         Err(e) => return Err(e),
     };
-    if let Some((code, why)) = refuse_foreign(&req, port) {
+    if let Some((code, why)) = refuse_foreign(&req, port, sh.public.is_some()) {
         return respond(&mut s, code, "text/plain", why);
     }
     match (req.method.as_str(), req.path.as_str()) {
@@ -326,13 +415,71 @@ fn handle(mut s: TcpStream, sh: &Shared) -> io::Result<()> {
                 None => respond(&mut s, 503, "application/json", br#"{"error":"not ready"}"#),
             }
         }
-        ("GET", "/live/stream") => stream(s, &sh.hub),
+        ("GET", "/live/stream") => {
+            let gzip = sh.public.is_some()
+                && req
+                    .header("accept-encoding")
+                    .is_some_and(|a| a.split(',').any(|e| e.trim().starts_with("gzip")));
+            stream(s, &sh.hub, gzip)
+        }
+        ("POST", "/live/prompt") if sh.public.is_some() => match parse_prompt(&req.body) {
+            Some((mode, text, thinking)) => {
+                let public = sh.public.as_ref().expect("public");
+                // Behind the Space's proxy, the visitor is the first forwarded address.
+                let client = req
+                    .header("x-forwarded-for")
+                    .and_then(|f| f.split(',').next())
+                    .map_or(peer, |c| c.trim().to_string());
+                let prompts = sh.prompts.lock().unwrap_or_else(|e| e.into_inner());
+                match public.enqueue(&client, &text) {
+                    Ok((id, ahead)) => {
+                        let epoch = sh.pace.epoch();
+                        let sent = prompts
+                            .send(Prompt {
+                                mode,
+                                text,
+                                thinking,
+                                epoch,
+                                id,
+                            })
+                            .is_ok();
+                        drop(prompts);
+                        sh.hub.publish("queue", &public.queue_json(&public.lock()));
+                        if sent {
+                            let body = serde_json::json!({"queued": true, "id": id, "ahead": ahead});
+                            respond(&mut s, 202, "application/json", body.to_string().as_bytes())
+                        } else {
+                            respond(&mut s, 503, "application/json", br#"{"error":"model loop stopped"}"#)
+                        }
+                    }
+                    Err((code, why)) => {
+                        let body = serde_json::json!({ "error": why });
+                        respond(&mut s, code, "application/json", body.to_string().as_bytes())
+                    }
+                }
+            }
+            None => respond(&mut s, 400, "text/plain", b"expected {\"text\": non-empty}"),
+        },
+        ("POST", "/live/pace") if sh.public.is_some() => respond(
+            &mut s,
+            403,
+            "text/plain",
+            b"every viewer of a public server paces its own view",
+        ),
         ("POST", "/live/prompt") => match parse_prompt(&req.body) {
-            Some((mode, text)) => {
+            Some((mode, text, thinking)) => {
                 let prompts = sh.prompts.lock().unwrap_or_else(|e| e.into_inner());
                 // Under the lock, so prompts queue in epoch order.
                 let epoch = sh.pace.new_prompt();
-                let sent = prompts.send(Prompt { mode, text, epoch }).is_ok();
+                let sent = prompts
+                    .send(Prompt {
+                        mode,
+                        text,
+                        thinking,
+                        epoch,
+                        id: 0,
+                    })
+                    .is_ok();
                 let (code, body): (u16, &[u8]) = if sent {
                     (202, br#"{"queued":true}"#)
                 } else {
@@ -509,8 +656,19 @@ fn byte_range(header: &str, size: u64) -> Result<Option<(u64, u64)>, ()> {
     Ok(Some(range))
 }
 
-fn stream(mut s: TcpStream, hub: &Hub) -> io::Result<()> {
-    s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\n")?;
+/// Relay events to one viewer; gzipped (flushed per event) when `gzip`:
+/// a public server's remote viewers, whose bins compress well.
+fn stream(mut s: TcpStream, hub: &Hub, gzip: bool) -> io::Result<()> {
+    let enc = if gzip { "Content-Encoding: gzip\r\n" } else { "" };
+    write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n{enc}Connection: keep-alive\r\n\r\n")?;
+    if gzip {
+        let z = flate2::write::GzEncoder::new(s, flate2::Compression::fast());
+        return relay(z, hub);
+    }
+    relay(s, hub)
+}
+
+fn relay(mut s: impl Write, hub: &Hub) -> io::Result<()> {
     let (sub, replay) = hub.subscribe();
     for ev in replay {
         s.write_all(&ev)?;
@@ -531,6 +689,8 @@ struct PromptBody {
     text: String,
     #[serde(default)]
     mode: Option<String>,
+    #[serde(default)]
+    thinking: bool,
 }
 
 #[derive(Deserialize)]
@@ -543,7 +703,7 @@ struct PaceBody {
     step: bool,
 }
 
-fn parse_prompt(body: &[u8]) -> Option<(Mode, String)> {
+fn parse_prompt(body: &[u8]) -> Option<(Mode, String, bool)> {
     let b: PromptBody = serde_json::from_slice(body).ok()?;
     if b.text.trim().is_empty() {
         return None;
@@ -553,7 +713,7 @@ fn parse_prompt(body: &[u8]) -> Option<(Mode, String)> {
     } else {
         Mode::Generate
     };
-    Some((mode, b.text))
+    Some((mode, b.text, b.thinking))
 }
 
 /// Insert the overlay script before `</body>` (idempotent).
@@ -619,6 +779,10 @@ mod tests {
     use super::*;
 
     fn start(viewer: &Path) -> (u16, Arc<Shared>, Receiver<Prompt>) {
+        start_with(viewer, None)
+    }
+
+    fn start_with(viewer: &Path, public: Option<Public>) -> (u16, Arc<Shared>, Receiver<Prompt>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = mpsc::channel();
@@ -628,6 +792,7 @@ mod tests {
             meta: Mutex::new(None),
             prompts: Mutex::new(tx),
             pace: Pace::default(),
+            public,
         });
         let sh = shared.clone();
         std::thread::spawn(move || serve(listener, sh));
@@ -742,7 +907,9 @@ mod tests {
             Prompt {
                 mode: Mode::Read,
                 text: "hi there".into(),
+                thinking: false,
                 epoch: 1,
+                id: 0,
             }
         );
         let empty = r#"{"text":"  "}"#;
@@ -818,6 +985,50 @@ mod tests {
     }
 
     #[test]
+    fn a_public_server_queues_prompts_with_limits_and_same_origin_posts() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("index.html"), "<body></body>").unwrap();
+        let (port, shared, prompts) = start_with(root.path(), Some(Public::new(20, 2)));
+        let space = "you-live.hf.space";
+        // Any Host: the Space's proxy names it.
+        let get = request(port, &format!("GET / HTTP/1.1\r\nHost: {space}\r\n\r\n")).0;
+        assert_eq!(get, 200);
+        let post = |path: &str, origin: &str, client: &str, body: &str| {
+            request(
+                port,
+                &format!(
+                    "POST {path} HTTP/1.1\r\nHost: {space}\r\nOrigin: {origin}\r\nX-Forwarded-For: {client}, 10.0.0.1\r\n\
+                     Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        };
+        let ours = format!("https://{space}");
+        let hi = r#"{"text":"hi"}"#;
+        assert_eq!(post("/live/prompt", "https://attacker.example", "1.1.1.1", hi).0, 403);
+        assert_eq!(post("/live/prompt", &format!("http://localhost:{port}"), "1.1.1.1", hi).0, 403);
+        let (code, body) = post("/live/prompt", &ours, "1.1.1.1", hi);
+        assert_eq!(code, 202, "{body}");
+        assert!(body.contains(r#""ahead":0"#), "{body}");
+        // One waiting prompt per visitor; a length cap; a queue cap.
+        assert_eq!(post("/live/prompt", &ours, "1.1.1.1", hi).0, 429);
+        assert_eq!(post("/live/prompt", &ours, "2.2.2.2", r#"{"text":"far too long for the cap"}"#).0, 413);
+        let (code, body) = post("/live/prompt", &ours, "2.2.2.2", hi);
+        assert_eq!(code, 202);
+        assert!(body.contains(r#""ahead":1"#), "{body}");
+        assert_eq!(post("/live/prompt", &ours, "3.3.3.3", hi).0, 503);
+        // Prompts queue rather than replace each other, and a started one
+        // frees its visitor's place.
+        let first = prompts.recv().unwrap();
+        let second = prompts.recv().unwrap();
+        assert!(shared.pace.is_current(first.epoch) && shared.pace.is_current(second.epoch));
+        shared.public.as_ref().unwrap().started(first.id, &shared.hub);
+        assert_eq!(post("/live/prompt", &ours, "1.1.1.1", hi).0, 202);
+        // Each viewer paces its own view.
+        assert_eq!(post("/live/pace", &ours, "1.1.1.1", r#"{"paused":true}"#).0, 403);
+    }
+
+    #[test]
     fn a_slow_viewer_misses_only_bins_frames() {
         let hub = Hub::default();
         let (sub, _) = hub.subscribe();
@@ -877,6 +1088,35 @@ mod tests {
         let next = pace.new_prompt();
         assert!(!waiter.join().unwrap());
         assert!(!pace.is_current(epoch) && pace.is_current(next));
+    }
+
+    #[test]
+    fn a_public_server_gzips_the_stream_event_by_event() {
+        let root = tempfile::tempdir().unwrap();
+        let (port, shared, _prompts) = start_with(root.path(), Some(Public::new(100, 4)));
+        shared.hub.publish("status", &serde_json::json!({"state": "ready"}));
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(b"GET /live/stream HTTP/1.1\r\nHost: x.hf.space\r\nAccept-Encoding: gzip, br\r\n\r\n")
+            .unwrap();
+        let mut r = io::BufReader::new(s);
+        let mut head = String::new();
+        loop {
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            head.push_str(&line);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        assert!(head.contains("Content-Encoding: gzip"), "{head}");
+        // Each event arrives decodable on its own, before the stream ends.
+        let mut z = io::BufReader::new(flate2::read::GzDecoder::new(r));
+        let mut line = String::new();
+        z.read_line(&mut line).unwrap();
+        assert_eq!(line, "event: status\n");
+        line.clear();
+        z.read_line(&mut line).unwrap();
+        assert_eq!(line, "data: {\"state\":\"ready\"}\n");
     }
 
     #[test]

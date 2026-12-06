@@ -207,7 +207,7 @@ async function runPrompt(engine, stop, meta, p) {
   if (p.mode === 'read') {
     ids = Array.from(engine.encode(p.text)).slice(0, limit);
   } else {
-    ids = Array.from(engine.chat_prompt(p.text));
+    ids = Array.from(engine.chat_prompt(p.text, !!p.thinking));
     if (ids.length + meta.max_tokens > limit) {
       throw new Error(`a prompt of ${ids.length} tokens plus ${meta.max_tokens} to generate exceeds the ${limit}-position limit`);
     }
@@ -292,10 +292,10 @@ window.liveTransport = {
     for (const [ev, h] of Object.entries(on)) (handlers[ev] = handlers[ev] || []).push(h);
     for (const ev of ['status', 'pace']) if (replay[ev] && on[ev]) on[ev](replay[ev]);
   },
-  async prompt(text, mode) {
+  async prompt(text, mode, thinking) {
     if (!session) throw new Error('the model is still loading');
     if (!String(text).trim()) throw new Error('empty prompt');
-    queued = { text, mode: mode === 'read' ? 'read' : 'generate', epoch: ++epoch };
+    queued = { text, mode: mode === 'read' ? 'read' : 'generate', thinking: !!thinking, epoch: ++epoch };
     pace.steps = 0;
     notify();
     if (!running) serve(session.engine, session.meta);
@@ -319,6 +319,7 @@ document.body.appendChild(overlay);
     const engine = await load(meta);
     console.log(`[live] ${meta.model} on ${engine.adapter()} in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
     engine.set_profile(PROFILE);
+    meta.thinking = engine.has_thinking();
     session = { engine, meta };
     resolveMeta(meta);
     status('ready', `type a prompt (${engine.adapter()})`);

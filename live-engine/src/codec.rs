@@ -25,21 +25,86 @@ pub fn encode_bins(flat: &[f32], sizes: &[usize]) -> (Vec<f32>, Vec<i8>) {
             codes.extend(std::iter::repeat_n(0i8, n));
             continue;
         }
-        codes.extend(v.iter().map(|&x| {
-            let a = x.abs();
-            if a == 0.0 || !a.is_finite() {
-                return 0;
-            }
-            let code = (CODES_PER_OCTAVE * (a as f64 / m as f64).log2()).round() + 127.0;
-            let code = code.clamp(0.0, 127.0) as i8;
-            if x < 0.0 {
-                -code
-            } else {
-                code
-            }
-        }));
+        codes.extend(v.iter().map(|&x| code(x, m)));
     }
     (scales, codes)
+}
+
+/// `x`'s code in a tensor whose largest magnitude is `m > 0`.
+fn code(x: f32, m: f32) -> i8 {
+    let a = x.abs();
+    if a == 0.0 || !a.is_finite() {
+        return 0;
+    }
+    let code = (CODES_PER_OCTAVE * (a as f64 / m as f64).log2()).round() + 127.0;
+    let code = code.clamp(0.0, 127.0) as i8;
+    if x < 0.0 {
+        -code
+    } else {
+        code
+    }
+}
+
+/// Set on a [`SparseFrame::tensors`] entry sent as a list of nonzero bins.
+pub const SPARSE_BIT: u32 = 1 << 31;
+
+/// A frame with only its nonzero tensors: a mixture-of-experts model lights
+/// 8 of each layer's experts per token, and an embedding table a few rows.
+///
+/// `tensors` lists the tensors with any nonzero code, ascending, each with
+/// its scale in `scales`. A tensor whose nonzero bins are few is flagged with
+/// [`SPARSE_BIT`]: its entry in `index` is a count `k` followed by `k` bin
+/// offsets within the tensor, with their codes in `sparse`. Every other
+/// listed tensor has all its codes, in order, in `dense`. Absent tensors are
+/// zero. `overlay.js` decodes the same layout.
+#[derive(Debug, Default, PartialEq)]
+pub struct SparseFrame {
+    pub tensors: Vec<u32>,
+    pub scales: Vec<f32>,
+    pub dense: Vec<i8>,
+    pub index: Vec<u32>,
+    pub sparse: Vec<i8>,
+}
+
+/// Encode `flat` (the concatenation of tensors of `sizes`) as a
+/// [`SparseFrame`], with the codes of [`encode_bins`].
+pub fn encode_sparse(flat: &[f32], sizes: &[usize]) -> SparseFrame {
+    let mut f = SparseFrame::default();
+    let mut off = 0;
+    for (ti, &n) in sizes.iter().enumerate() {
+        let v = &flat[off..off + n];
+        off += n;
+        let m = v.iter().fold(0f32, |a, x| a.max(x.abs()));
+        if m == 0.0 || !m.is_finite() {
+            continue;
+        }
+        let nonzero = v.iter().filter(|&&x| code(x, m) != 0).count();
+        if nonzero == 0 {
+            continue;
+        }
+        f.scales.push(m);
+        // An offset and a code cost 5 bytes, a code in full 1.
+        if nonzero * 5 < n {
+            f.tensors.push(ti as u32 | SPARSE_BIT);
+            f.index.push(nonzero as u32);
+            for (i, &x) in v.iter().enumerate() {
+                let c = code(x, m);
+                if c != 0 {
+                    f.index.push(i as u32);
+                    f.sparse.push(c);
+                }
+            }
+        } else {
+            f.tensors.push(ti as u32);
+            f.dense.extend(v.iter().map(|&x| code(x, m)));
+        }
+    }
+    f
+}
+
+/// Little-endian bytes of `v`.
+pub fn le_bytes<T: Copy, const N: usize>(v: &[T], to: impl Fn(T) -> [u8; N]) -> Vec<u8> {
+    v.iter().flat_map(|&x| to(x)).collect()
 }
 
 /// Inverse of [`encode_bins`] (mirrors the decoder in `overlay.js`).
@@ -115,6 +180,50 @@ mod tests {
         let (scales, codes) = encode_bins(&[0.0, 0.0, f32::NAN, 1.0], &[2, 0, 2]);
         assert_eq!(scales, vec![0.0, 0.0, 1.0]);
         assert_eq!(codes, vec![0, 0, 0, 127]);
+    }
+
+    /// Inverse of [`encode_sparse`], into per-tensor scales and codes.
+    fn decode_sparse(f: &SparseFrame, sizes: &[usize]) -> (Vec<f32>, Vec<i8>) {
+        let offs: Vec<usize> = sizes.iter().scan(0, |o, &n| { *o += n; Some(*o - n) }).collect();
+        let mut scales = vec![0f32; sizes.len()];
+        let mut codes = vec![0i8; sizes.iter().sum()];
+        let (mut d, mut ix, mut sp) = (0, 0, 0);
+        for (&t, &m) in f.tensors.iter().zip(&f.scales) {
+            let ti = (t & !SPARSE_BIT) as usize;
+            scales[ti] = m;
+            if t & SPARSE_BIT != 0 {
+                let k = f.index[ix] as usize;
+                for &i in &f.index[ix + 1..ix + 1 + k] {
+                    codes[offs[ti] + i as usize] = f.sparse[sp];
+                    sp += 1;
+                }
+                ix += 1 + k;
+            } else {
+                codes[offs[ti]..offs[ti] + sizes[ti]].copy_from_slice(&f.dense[d..d + sizes[ti]]);
+                d += sizes[ti];
+            }
+        }
+        (scales, codes)
+    }
+
+    #[test]
+    fn sparse_frames_carry_the_same_codes_and_drop_zero_tensors() {
+        let sizes = [6, 0, 4, 20, 3];
+        let mut flat = vec![0f32; 33];
+        flat[..6].copy_from_slice(&[1.0, -2.0, 0.5, 0.0, 3.0, 4.0]);
+        // tensor 2 stays zero; tensor 3 has two nonzero bins of 20: sparse.
+        flat[10 + 4] = -7.0;
+        flat[10 + 17] = 0.25;
+        flat[30..33].copy_from_slice(&[f32::NAN, 1.0, 1.0]);
+        let f = encode_sparse(&flat, &sizes);
+        assert_eq!(f.tensors, vec![0, 3 | SPARSE_BIT, 4]);
+        assert_eq!(f.index, vec![2, 4, 17]);
+        let (scales, codes) = decode_sparse(&f, &sizes);
+        let (want_scales, want_codes) = encode_bins(&flat, &sizes);
+        assert_eq!(codes, want_codes);
+        for (a, b) in scales.iter().zip(&want_scales) {
+            assert!(a == b || *a == 0.0, "{scales:?} vs {want_scales:?}");
+        }
     }
 
     #[test]

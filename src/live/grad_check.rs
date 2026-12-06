@@ -171,6 +171,7 @@ fn check(cfg: LiveConfig, history: &[u32], token: u32, forced: Option<u32>) {
             Kind::Embed | Kind::Unembed => {
                 sparse_total += got.iter().map(|&v| v as f64).sum::<f64>()
             }
+            Kind::Expert { .. } | Kind::Gathered(_) => unreachable!("dense models only"),
         }
     }
     // Embedding and unembedding: compare totals (tied checkpoints share one matrix).

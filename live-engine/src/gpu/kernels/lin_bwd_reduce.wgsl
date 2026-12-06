@@ -1,9 +1,10 @@
-// Finish a group's backward. P: n (columns), tiles, glu, segments, bins_off,
-// then per segment (member): first chunk, chunks per bin row, rb, cb.
+// Finish a group's backward. P: n (columns), tiles, flags (1: glu, 2: acc),
+// segments, bins_off, goff, guoff (vec4 offsets of g and gu), then per
+// segment (member): first chunk, chunks per bin row, rb, cb.
 // Threads [0, n / 4) sum the tiles' gpart into the input gradient W^T delta,
 // four columns each, and write it to g; with glu, it is the gradient of
 // act = silu(gate) * up (gu = [gate; up]), and they write the gradients with
-// respect to gate (g[0, n)) and up (g[n, 2 n)) instead.
+// respect to gate (g[0, n)) and up (g[n, 2 n)) instead. With acc, g is added to.
 // Threads [n / 4, n / 4 + bins) write each segment's bins in turn, from
 // bins_off: bins[r, c] = the sum of bq over bin row r's chunks and bin column
 // c's quads = sum_{i in r, j in c} delta_i W_ij x_j.
@@ -23,20 +24,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var b = 0u; b < p(1u); b++) {
             s += gpart[b * n4 + id];
         }
-        if (p(2u) != 0u) {
-            let x = gu[id];
-            let u = gu[n4 + id];
+        let go = p(5u);
+        if ((p(2u) & 1u) != 0u) {
+            let x = gu[p(6u) + id];
+            let u = gu[p(6u) + n4 + id];
             let sg = 1.0 / (1.0 + exp(-x));
-            g[id] = s * u * sg * (1.0 + x * (1.0 - sg));
-            g[n4 + id] = s * x * sg;
+            g[go + id] = s * u * sg * (1.0 + x * (1.0 - sg));
+            g[go + n4 + id] = s * x * sg;
+        } else if ((p(2u) & 2u) != 0u) {
+            g[go + id] += s;
         } else {
-            g[id] = s;
+            g[go + id] = s;
         }
         return;
     }
     var b = id - n4;
     for (var t = 0u; t < p(3u); t++) {
-        let q = 5u + 4u * t;
+        let q = 7u + 4u * t;
         let kpr = p(q + 1u);
         let cb = p(q + 3u);
         let count = p(q + 2u) * cb;

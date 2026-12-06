@@ -109,7 +109,7 @@ impl LayoutShape for ArchLayout {
         let t_sz = TILE as u64;
         let mut set: BTreeSet<(u32, u32)> = BTreeSet::new();
         for t in &self.tensors {
-            if arch::detail_depth_for_scale(t.scale) < level {
+            if arch::tensor_detail_depth(&t.name, t.scale) < level {
                 continue;
             }
             let x0 = t.canvas_x as u64 * f;

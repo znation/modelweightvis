@@ -18,6 +18,10 @@ pub enum Kind {
     Embed,
     /// The unembedding (rows of the chosen token and the runner-up).
     Unembed,
+    /// One routed expert's matrix (Qwen4): lit only on steps that route to it.
+    Expert { layer: usize, expert: usize },
+    /// Shard `k` of a table read a few rows per step (Qwen4's n-gram embedding).
+    Gathered(usize),
 }
 
 #[derive(Debug, Clone)]

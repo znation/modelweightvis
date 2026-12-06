@@ -77,6 +77,7 @@ pub(super) fn render(
         out.into(),
         "--title".into(),
         title.into(),
+        "--live-text-only".into(),
     ];
     if three_d {
         argv.push("--3d".into());

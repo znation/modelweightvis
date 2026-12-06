@@ -300,6 +300,12 @@ pub struct ModelArgs {
     /// much each block of weights mattered for each chosen token to a rendered
     /// viewer, served at http://127.0.0.1:PORT/ (and opened in the browser)
     /// until interrupted. Uses the Apple-silicon GPU when there is one.
+    /// Render a viewer for `--live-viewer`: leave out the tensors the live
+    /// view never runs (multi-token-prediction heads, vision towers), as the
+    /// viewers `--live` renders itself do.
+    #[arg(long, help_heading = "Live view")]
+    pub live_text_only: bool,
+
     #[arg(
         long,
         value_name = "MODEL",
@@ -397,6 +403,18 @@ pub struct ModelArgs {
         help_heading = "Live view"
     )]
     pub live_space: Option<String>,
+
+    /// Serve for a hosted Space: bind every interface (with `--live-port`,
+    /// e.g. 7860), queue visitors' prompts (one waiting per visitor) instead
+    /// of replacing the running one, let each viewer pace its own view, and
+    /// send each viewer at most 4 frames per second, gzipped.
+    #[arg(
+        long,
+        group = "live_flags",
+        conflicts_with_all = ["live_out", "live_space"],
+        help_heading = "Live view"
+    )]
+    pub live_public: bool,
 }
 
 impl ModelArgs {
@@ -453,6 +471,7 @@ impl ModelArgs {
             out: self.live_out.clone(),
             space: self.live_space.clone(),
             three_d: self.arbvis.three_d(),
+            public: self.live_public,
         }))
     }
 }

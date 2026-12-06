@@ -69,6 +69,9 @@ pub fn run_live(args: &ModelArgs, rt: &tokio::runtime::Runtime) -> Option<anyhow
 /// directory-safetensors `--diff`, file-pair tensor `--diff`, and
 /// FormatPlugin-driven `ModelInfo` population.
 pub fn register_all(registry: &mut Registry, args: &ModelArgs) {
+    if args.live_text_only {
+        layout::arch::LIVE_TEXT_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     // --- Static plugins (independent of the parsed flags) ---
 
     // Per-format header parsers — first plugin that detects a path wins. Stuff

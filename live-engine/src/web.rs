@@ -154,9 +154,15 @@ impl LiveEngine {
         self.text.encode(text).map_err(js)
     }
 
-    /// Token ids of a single-turn chat prompt ending where the reply starts.
-    pub fn chat_prompt(&self, text: &str) -> Result<Vec<u32>, JsError> {
-        self.text.chat_prompt(text).map_err(js)
+    /// Token ids of a single-turn chat prompt ending where the reply starts,
+    /// with the model's thinking on or off.
+    pub fn chat_prompt(&self, text: &str, thinking: bool) -> Result<Vec<u32>, JsError> {
+        self.text.chat_prompt(text, thinking).map_err(js)
+    }
+
+    /// Whether prompts can turn the model's thinking on and off.
+    pub fn has_thinking(&self) -> bool {
+        self.text.has_thinking()
     }
 
     /// Ids that end a generated reply.

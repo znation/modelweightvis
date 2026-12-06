@@ -304,6 +304,7 @@ impl MetalEngine {
             runner_up,
             margin,
             bins,
+            routes: Vec::new(),
         })
     }
 }

@@ -4,7 +4,7 @@
 // dispatch in a shared uniform buffer.
 
 struct Params {
-    v: array<vec4<u32>, 5>,
+    v: array<vec4<u32>, 8>,
 }
 
 @group(1) @binding(0) var<uniform> P: Params;
@@ -33,4 +33,34 @@ fn bf4(w: vec2<u32>) -> vec4<f32> {
 // Element `i` of a packed bf16 array, given the word that holds it.
 fn bf_at(w: u32, i: u32) -> f32 {
     return select(bf_lo(w), bf_hi(w), (i & 1u) == 1u);
+}
+
+// An FP8 e4m3 byte (the low 8 bits of b) as f32: sign, 4-bit exponent with
+// bias 7, 3-bit mantissa; exponent 0 is subnormal (m / 8 · 2^-6).
+fn e4m3(b: u32) -> f32 {
+    let m = b & 7u;
+    let ex = (b >> 3u) & 15u;
+    let sign = (b & 0x80u) << 24u;
+    let normal = bitcast<f32>(sign | ((ex + 120u) << 23u) | (m << 20u));
+    let sub = bitcast<f32>(sign | bitcast<u32>(f32(m) * 0.001953125));
+    return select(normal, sub, ex == 0u);
+}
+
+// Four e4m3 bytes packed in a word, lowest byte first.
+fn e4m3x4(w: u32) -> vec4<f32> {
+    return vec4<f32>(e4m3(w), e4m3(w >> 8u), e4m3(w >> 16u), e4m3(w >> 24u));
+}
+
+fn sigmoid(x: f32) -> f32 {
+    return 1.0 / (1.0 + exp(-x));
+}
+
+fn silu(x: f32) -> f32 {
+    return x * sigmoid(x);
+}
+
+// d silu(x) / dx.
+fn silu_d(x: f32) -> f32 {
+    let s = sigmoid(x);
+    return s * (1.0 + x * (1.0 - s));
 }

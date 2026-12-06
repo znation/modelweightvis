@@ -22,6 +22,9 @@ pub struct StepOut {
     pub margin: f32,
     /// Concatenated bins of every tensor, in [`build_specs`] order.
     pub bins: Vec<f32>,
+    /// A mixture-of-experts model's routing: per layer, each routed expert
+    /// and its router weight. Empty for dense models.
+    pub routes: Vec<Vec<(u32, f32)>>,
 }
 
 /// Every binned tensor: the dense taps in forward order, then the embedding,
@@ -89,7 +92,8 @@ pub fn assemble(
     let sparse_src = flat.len() - embed_cb - 2 * unembed_cb;
     for spec in specs {
         match spec.kind {
-            Kind::Dense(_) => {
+            // Dense decoders have no experts or gathered tables.
+            Kind::Dense(_) | Kind::Expert { .. } | Kind::Gathered(_) => {
                 bins.extend_from_slice(&flat[src..src + spec.len()]);
                 src += spec.len();
             }

@@ -101,6 +101,7 @@ impl Stepper {
             runner_up,
             margin: logits[next as usize] - logits[runner_up as usize],
             bins,
+            routes: Vec::new(),
         })
     }
 }

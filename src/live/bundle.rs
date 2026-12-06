@@ -51,6 +51,10 @@ fn live_dir_name(meta: &str) -> String {
 }
 
 pub fn run(opts: &LiveOpts, rt: &Runtime) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !super::engine::is_qwen4(&opts.model),
+        "Qwen4 is too large to run in a browser; serve it with --live instead of --live-out / --live-space"
+    );
     let (repo, revision) = hub_origin(&opts.model)?;
     let Some(out) = &opts.out else {
         // Deploying only: stage the bundle in the temp dir.

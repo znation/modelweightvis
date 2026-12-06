@@ -38,6 +38,32 @@ const MAX_LAYER_WIDTH: u32 = 65_536;
 /// depth detail tiles (`ArchLayout::detail_depth`).
 const CAP_HI: u32 = 2048;
 
+/// Set for the viewers `--live` renders: tensors the live engines never run
+/// (an MTP head, a vision tower) are left out, so they take no canvas or
+/// volume space.
+pub static LIVE_TEXT_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a live render leaves `name` out (see [`LIVE_TEXT_ONLY`]).
+fn left_out(name: &str) -> bool {
+    LIVE_TEXT_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+        && (name.starts_with("mtp.") || name.contains(".mtp.") || name.contains("visual."))
+}
+
+/// Upper bound on the longer display axis of one layer's grid of experts
+/// (one matrix of every expert): the grid is scaled as one unit, so experts
+/// of a layer share a scale. 4,096 px leaves a 256-expert grid about 24 bins
+/// per expert per matrix at 32 px per bin.
+const CAP_EXPERTS: u32 = 4096;
+
+/// Upper bound on the longer display axis of a sharded table's panel (see
+/// [`place_panel`]), scaled as one unit. Qwen4's n-gram table is 128 shards
+/// of 262,144 × 128: each shrunk on its own to [`CAP_HI`] they were 1 px
+/// wide; as one panel at this cap, 8 px.
+const CAP_PANEL: u32 = 16384;
+
+/// Display gap between experts in a grid, in overview pixels.
+const EXPERT_GAP: u32 = 2;
+
 /// Minimum display thickness, in overview pixels, that a tensor's *shorter*
 /// axis is enlarged toward (`scale > 1`) so a thin 1×N vector reads as visible
 /// data rather than a 1px sliver lost in the gutter. Bounded by `CAP_HI` on the
@@ -69,6 +95,23 @@ pub fn detail_depth_for_scale(scale: f32) -> u32 {
         return 0;
     }
     ((1.0 / scale).log2().ceil() as u32).clamp(1, D_MAX)
+}
+
+/// Most detail levels for the bulk of a large mixture-of-experts checkpoint:
+/// its experts (thousands of tensors) and an n-gram embedding table. At full
+/// depth their tiles were 85 of the 87 GB of Qwen4-35B-A3B's 2D render;
+/// zoomed in past this cap, their area upsamples the overview.
+const D_MAX_BULK: u32 = 2;
+
+/// [`detail_depth_for_scale`] for the tensor `name`, with experts and n-gram
+/// tables capped at [`D_MAX_BULK`].
+pub fn tensor_detail_depth(name: &str, scale: f32) -> u32 {
+    let d = detail_depth_for_scale(scale);
+    if name.contains(".experts.") || name.contains("_exps") || name.contains("ngram_embedding") {
+        d.min(D_MAX_BULK)
+    } else {
+        d
+    }
 }
 
 /// Uniform display scale (display px per element, linear) for a tensor of
@@ -229,7 +272,9 @@ impl ArchLayout {
             };
             let off = cumulative_offsets.get(sidx).copied().unwrap_or(0);
             for t in &st.tensors {
-                all.push((sidx, t, off));
+                if !left_out(&t.name) {
+                    all.push((sidx, t, off));
+                }
             }
         }
         if all.is_empty() {
@@ -268,6 +313,34 @@ impl ArchLayout {
                 }
                 LayerSlot::TopLevel { .. } | LayerSlot::Generic { .. } => {
                     top_level.push((*sidx, *t, *base_off));
+                }
+            }
+        }
+
+        // Experts are each their own tensor, drawn as a grid in their layer's
+        // slot: take them out of the per-layer sub-paths here.
+        let expert_groups = take_experts(&mut blocks);
+
+        // A sub-path present in exactly one of many layers (Qwen4's n-gram
+        // embedding at layer 1) is that layer's own; drawn top-level, it
+        // doesn't reserve empty slots in every other layer.
+        if blocks.len() >= 8 {
+            let mut count: BTreeMap<String, u32> = BTreeMap::new();
+            for sub in blocks.values() {
+                for k in sub.keys() {
+                    *count.entry(k.clone()).or_default() += 1;
+                }
+            }
+            for sub in blocks.values_mut() {
+                let lone: Vec<String> = sub
+                    .keys()
+                    .filter(|k| count[*k] == 1)
+                    .cloned()
+                    .collect();
+                for k in lone {
+                    if let Some(v) = sub.remove(&k) {
+                        top_level.push(v);
+                    }
                 }
             }
         }
@@ -312,6 +385,11 @@ impl ArchLayout {
                     set.insert(k.clone());
                 }
             }
+            for groups in expert_groups.values() {
+                for k in groups.keys() {
+                    set.insert(k.clone());
+                }
+            }
             // Also seed from any safetensors.index.json: tensor names listed
             // there but not loaded (different shard) become canonical slots
             // too. They have no dtype/shape so they only reserve a slot in
@@ -320,7 +398,8 @@ impl ArchLayout {
                 if let Some(idx) = m.index.as_ref() {
                     for name in idx.weight_map.keys() {
                         if let Some(sub) = extract_block_sub_path(name) {
-                            set.insert(sub);
+                            // Per-expert names reserve their group's slot.
+                            set.insert(split_expert_key(&sub).map_or(sub, |(k, _)| k));
                         }
                     }
                 }
@@ -347,6 +426,13 @@ impl ArchLayout {
                         let (dw, dh) = disp_dims(r, c, pick_scale(r, c));
                         max_w = max_w.max(dw);
                         max_h = max_h.max(dh);
+                    }
+                }
+                for groups in expert_groups.values() {
+                    if let Some(g) = groups.get(sp) {
+                        let (gw, gh) = ExpertGrid::of(g).size();
+                        max_w = max_w.max(gw);
+                        max_h = max_h.max(gh);
                     }
                 }
                 let slot = Slot {
@@ -386,8 +472,15 @@ impl ArchLayout {
                 disp_dims(rows, c, pick_scale(rows, c)).0
             })
             .collect();
+        let panel: Vec<&TensorMeta> = top_level
+            .iter()
+            .filter(|(_, t, _)| shard_index(&t.name).is_some())
+            .map(|(_, t, _)| *t)
+            .collect();
+        let panel_w: u32 = panel_dims(&panel).iter().map(|d| d.0 + EXPERT_GAP).sum();
         let canvas_w = grid_w
             .max(top_widths.iter().copied().max().unwrap_or(0))
+            .max(panel_w)
             .max(1);
 
         // Lay tensors out top-to-bottom:
@@ -403,9 +496,24 @@ impl ArchLayout {
         let mut layer_bounds: Vec<LayerBounds> = Vec::new();
         let mut cursor_y: u32 = 0;
 
-        // 1. Input-side top-levels.
+        // 1. Input-side top-levels. The shards of one table (`….shard_{k}.…`,
+        // Qwen4's n-gram embedding) sit side by side as one panel, in numeric
+        // order, where the first shard would have gone.
+        let mut shards: Vec<(u32, (usize, &TensorMeta, u64))> = top_inputs
+            .iter()
+            .filter_map(|e| shard_index(&e.1.name).map(|k| (k, *e)))
+            .collect();
+        shards.sort_by_key(|(k, _)| *k);
+        let mut panel_done = false;
         for (sidx, t, base_off) in &top_inputs {
-            cursor_y = place_top_level(&mut tensors, canvas_w, cursor_y, *sidx, t, *base_off);
+            if shard_index(&t.name).is_none() {
+                cursor_y = place_top_level(&mut tensors, canvas_w, cursor_y, *sidx, t, *base_off);
+            } else if !panel_done && shards.len() > 1 {
+                panel_done = true;
+                cursor_y = place_panel(&mut tensors, canvas_w, cursor_y, &shards);
+            } else if shards.len() == 1 {
+                cursor_y = place_top_level(&mut tensors, canvas_w, cursor_y, *sidx, t, *base_off);
+            }
         }
 
         // 2. Transformer blocks arranged in a `cols`-wide grid. The grid is
@@ -453,6 +561,28 @@ impl ArchLayout {
                         layer_idx: Some(*idx),
                         packed_sidecars: t.packed_sidecars.clone(),
                     });
+                } else if let Some(g) = expert_groups.get(idx).and_then(|m| m.get(sp)) {
+                    let grid = ExpertGrid::of(g);
+                    for (k, e) in g.iter().enumerate() {
+                        let (gx, gy) = grid.cell(k);
+                        tensors.push(PlacedTensor {
+                            source_idx: e.sidx,
+                            tensor_id: 0,
+                            name: e.name.clone(),
+                            dtype: e.dtype,
+                            tensor_byte_start: e.byte_start,
+                            tensor_rows: e.rows,
+                            tensor_cols: e.cols,
+                            disp_w: grid.cell_w,
+                            disp_h: grid.cell_h,
+                            scale: grid.scale,
+                            canvas_x: block_x.saturating_add(pl.x).saturating_add(gx),
+                            canvas_y: block_y.saturating_add(pl.y).saturating_add(gy),
+                            hue: name_hue(sp),
+                            layer_idx: Some(*idx),
+                            packed_sidecars: None,
+                        });
+                    }
                 }
             }
             layer_bounds.push(LayerBounds {
@@ -515,7 +645,7 @@ impl ArchLayout {
         // tensor drives it). `0` when nothing was shrunk.
         let detail_depth = tensors
             .iter()
-            .map(|t| detail_depth_for_scale(t.scale))
+            .map(|t| tensor_detail_depth(&t.name, t.scale))
             .max()
             .unwrap_or(0);
 
@@ -1140,6 +1270,206 @@ fn maybe_log_moe_hint(names: &[&str]) {
     }
 }
 
+/// One expert's matrix: a whole per-expert tensor, or one expert's slice of
+/// a fused `[E, rows, cols]` tensor.
+#[derive(Debug, Clone)]
+struct ExpertSlice {
+    sidx: usize,
+    /// `<fused name>.<e>`, or the per-expert tensor's own name.
+    name: String,
+    dtype: Dtype,
+    /// Absolute byte offset of the slice's first element.
+    byte_start: u64,
+    rows: u64,
+    cols: u64,
+}
+
+/// `experts.{E}.{leaf}` sub-paths (per-expert tensors): the group key
+/// (`….experts.{leaf}`) and the expert index.
+fn split_expert_key(sub: &str) -> Option<(String, u32)> {
+    let (head, rest) = sub.split_once("experts.")?;
+    let (e, leaf) = rest.split_once('.')?;
+    let e: u32 = e.parse().ok()?;
+    Some((format!("{head}experts.{leaf}"), e))
+}
+
+/// Remove every layer's experts from `blocks` and return them grouped per
+/// layer by matrix (one group per `gate_up_proj`, `down_proj`, … and scale
+/// tensor), in expert order. Fused `[E, R, C]` tensors are cut into their E
+/// slices; per-expert tensors are gathered by their shared leaf.
+fn take_experts(
+    blocks: &mut BTreeMap<u32, BTreeMap<String, (usize, &TensorMeta, u64)>>,
+) -> BTreeMap<u32, BTreeMap<String, Vec<ExpertSlice>>> {
+    let mut out: BTreeMap<u32, BTreeMap<String, Vec<(u32, ExpertSlice)>>> = BTreeMap::new();
+    for (layer, sub) in blocks.iter_mut() {
+        let keys: Vec<String> = sub.keys().cloned().collect();
+        for k in keys {
+            let (sidx, t, base) = sub[&k];
+            let fused = (k.contains("experts") || k.contains("_exps"))
+                && t.shape.len() == 3
+                && t.shape[0] > 1;
+            if fused {
+                let (e, rows, cols) = (t.shape[0], t.shape[1], t.shape[2]);
+                let per = t.dtype.stride().bytes_per_row(cols) * rows;
+                if per == 0 {
+                    continue;
+                }
+                let group = out.entry(*layer).or_default().entry(k.clone()).or_default();
+                for x in 0..e {
+                    group.push((
+                        x as u32,
+                        ExpertSlice {
+                            sidx,
+                            name: format!("{}.{x}", t.name),
+                            dtype: t.dtype,
+                            byte_start: base + t.file_start + x * per,
+                            rows,
+                            cols,
+                        },
+                    ));
+                }
+                sub.remove(&k);
+            } else if let Some((key, x)) = split_expert_key(&k) {
+                let (rows, cols) = t.element_shape();
+                out.entry(*layer).or_default().entry(key).or_default().push((
+                    x,
+                    ExpertSlice {
+                        sidx,
+                        name: t.name.clone(),
+                        dtype: t.dtype,
+                        byte_start: base + t.file_start,
+                        rows,
+                        cols,
+                    },
+                ));
+                sub.remove(&k);
+            }
+        }
+    }
+    out.into_iter()
+        .map(|(l, groups)| {
+            let groups = groups
+                .into_iter()
+                .map(|(k, mut v)| {
+                    v.sort_by_key(|(x, _)| *x);
+                    (k, v.into_iter().map(|(_, s)| s).collect())
+                })
+                .collect();
+            (l, groups)
+        })
+        .collect()
+}
+
+/// A layer's experts (one matrix each) as a near-square grid of equal cells,
+/// scaled as one unit so its long side is at most [`CAP_EXPERTS`].
+struct ExpertGrid {
+    cols: u32,
+    rows: u32,
+    cell_w: u32,
+    cell_h: u32,
+    scale: f32,
+}
+
+impl ExpertGrid {
+    fn of(experts: &[ExpertSlice]) -> Self {
+        let n = experts.len().max(1) as u32;
+        let cols = (n as f64).sqrt().ceil() as u32;
+        let rows = n.div_ceil(cols);
+        // Cells fit the largest expert (they agree in practice).
+        let er = experts.iter().map(|e| e.rows).max().unwrap_or(1).max(1);
+        let ec = experts.iter().map(|e| e.cols).max().unwrap_or(1).max(1);
+        let long = (cols as f64 * ec as f64).max(rows as f64 * er as f64);
+        // Thin matrices (scale vectors) are enlarged like single tensors.
+        let scale = (CAP_EXPERTS as f64 / long).min(pick_scale(er, ec) as f64) as f32;
+        let (cell_w, cell_h) = disp_dims(er, ec, scale);
+        Self {
+            cols,
+            rows,
+            cell_w,
+            cell_h,
+            scale,
+        }
+    }
+
+    /// Display size of the whole grid.
+    fn size(&self) -> (u32, u32) {
+        let span = |n: u32, cell: u32| n * cell + n.saturating_sub(1) * EXPERT_GAP;
+        (span(self.cols, self.cell_w), span(self.rows, self.cell_h))
+    }
+
+    /// Offset of the `k`-th expert's cell from the grid's top-left.
+    fn cell(&self, k: usize) -> (u32, u32) {
+        let k = k as u32;
+        (
+            (k % self.cols) * (self.cell_w + EXPERT_GAP),
+            (k / self.cols) * (self.cell_h + EXPERT_GAP),
+        )
+    }
+}
+
+/// `k` in a `….shard_{k}.…` tensor name.
+fn shard_index(name: &str) -> Option<u32> {
+    let rest = &name[name.find(".shard_")? + 7..];
+    rest.split('.').next()?.parse().ok()
+}
+
+/// Place a table's shards side by side, centred, at `cursor_y` (each at its
+/// own footprint). Returns the advanced cursor.
+fn place_panel(
+    tensors: &mut Vec<PlacedTensor>,
+    canvas_w: u32,
+    cursor_y: u32,
+    shards: &[(u32, (usize, &TensorMeta, u64))],
+) -> u32 {
+    let metas: Vec<&TensorMeta> = shards.iter().map(|(_, (_, t, _))| *t).collect();
+    let dims = panel_dims(&metas);
+    let total: u32 = dims.iter().map(|d| d.0 + EXPERT_GAP).sum::<u32>().saturating_sub(EXPERT_GAP);
+    let mut x = canvas_w.saturating_sub(total) / 2;
+    let mut h = 0;
+    for ((_, (sidx, t, base)), (dw, dh, s)) in shards.iter().zip(dims) {
+        let (rows, cols) = t.element_shape();
+        tensors.push(PlacedTensor {
+            source_idx: *sidx,
+            tensor_id: 0,
+            name: t.name.clone(),
+            dtype: t.dtype,
+            tensor_byte_start: base + t.file_start,
+            tensor_rows: rows,
+            tensor_cols: cols,
+            disp_w: dw,
+            disp_h: dh,
+            scale: s,
+            canvas_x: x,
+            canvas_y: cursor_y,
+            hue: name_hue(&t.name),
+            layer_idx: None,
+            packed_sidecars: t.packed_sidecars.clone(),
+        });
+        x += dw + EXPERT_GAP;
+        h = h.max(dh);
+    }
+    cursor_y.saturating_add(h).saturating_add(PAD)
+}
+
+/// Each shard's display (width, height, scale) in a panel of `shards` side
+/// by side: one scale for all, so the panel's longer axis is at most
+/// [`CAP_PANEL`].
+fn panel_dims(shards: &[&TensorMeta]) -> Vec<(u32, u32, f32)> {
+    let (w, h) = shards.iter().fold((0u64, 0u64), |(w, h), t| {
+        let (r, c) = t.element_shape();
+        (w + c, h.max(r))
+    });
+    let s = (CAP_PANEL as f32 / w.max(h).max(1) as f32).min(1.0);
+    shards
+        .iter()
+        .map(|t| {
+            let (r, c) = t.element_shape();
+            let (dw, dh) = disp_dims(r, c, s);
+            (dw, dh, s)
+        })
+        .collect()
+}
+
 /// Place one top-level tensor centred horizontally at `cursor_y`, at its
 /// display footprint (element shape scaled by [`pick_scale`], preserving the
 /// true 2D aspect — no row re-wrapping). Returns the advanced cursor.
@@ -1477,6 +1807,135 @@ mod tests {
     /// the way down to zoom 0. Without this, the leaflet viewer asks for
     /// `tiles/0/0/0.avif`, gets a 404, and renders a blank canvas — which is
     /// exactly the regression this test guards.
+    /// A small MoE stack: per layer, attention, a router, and experts either
+    /// fused (`[E, R, C]`) or split (one tensor per expert and matrix), in
+    /// bf16; plus Qwen4's n-gram shards in layer 1 only (with 8 layers).
+    fn moe_tensors(fused: bool, layers: u32, experts: u64) -> Vec<TensorMeta> {
+        let (d, i) = (64u64, 32u64);
+        let mut out = Vec::new();
+        let mut off = 0u64;
+        let mut push = |name: String, shape: Vec<u64>| {
+            let n: u64 = shape.iter().product::<u64>() * 2;
+            out.push(TensorMeta {
+                name,
+                dtype: Dtype::BF16,
+                shape,
+                file_start: off,
+                file_end: off + n,
+                packed_sidecars: None,
+            });
+            off += n;
+        };
+        for l in 0..layers {
+            let p = format!("model.language_model.layers.{l}");
+            push(format!("{p}.self_attn.q_proj.weight"), vec![d, d]);
+            push(format!("{p}.mlp.gate.weight"), vec![experts, d]);
+            if fused {
+                push(format!("{p}.mlp.experts.gate_up_proj"), vec![experts, 2 * i, d]);
+                push(format!("{p}.mlp.experts.down_proj"), vec![experts, d, i]);
+            } else {
+                for e in 0..experts {
+                    push(format!("{p}.mlp.experts.{e}.gate_proj.weight"), vec![i, d]);
+                    push(format!("{p}.mlp.experts.{e}.up_proj.weight"), vec![i, d]);
+                    push(format!("{p}.mlp.experts.{e}.down_proj.weight"), vec![d, i]);
+                }
+            }
+            if l == 1 {
+                for k in [0u32, 2, 1, 10] {
+                    push(format!("{p}.ple.ple_embedding.ngram_embedding.shard_{k}.weight"), vec![4096, 16]);
+                }
+                push(format!("{p}.ple.key_proj.weight"), vec![4 * d, d]);
+            }
+        }
+        push("model.language_model.embed_tokens.weight".into(), vec![512, d]);
+        push("lm_head.weight".into(), vec![512, d]);
+        out
+    }
+
+    fn build(tensors: Vec<TensorMeta>) -> ArchLayout {
+        ArchLayout::try_build(&[synthetic_source(tensors)], &[0], &[]).unwrap()
+    }
+
+    #[test]
+    fn fused_experts_become_a_grid_of_slices_tiling_the_tensor() {
+        let tensors = moe_tensors(true, 8, 8);
+        let layout = build(tensors.clone());
+        for t in tensors.iter().filter(|t| t.shape.len() == 3) {
+            let mut slices: Vec<&PlacedTensor> = layout
+                .tensors
+                .iter()
+                .filter(|p| p.name.rsplit_once('.').is_some_and(|(h, e)| h == t.name && e.parse::<u32>().is_ok()))
+                .collect();
+            assert_eq!(slices.len(), 8, "{}: every expert placed once", t.name);
+            slices.sort_by_key(|p| p.tensor_byte_start);
+            let per = t.shape[1] * t.shape[2] * 2;
+            for (e, p) in slices.iter().enumerate() {
+                assert_eq!(p.name, format!("{}.{e}", t.name));
+                assert_eq!(p.tensor_byte_start, t.file_start + e as u64 * per);
+                assert_eq!((p.tensor_rows, p.tensor_cols), (t.shape[1], t.shape[2]));
+            }
+            assert_eq!(slices[7].tensor_byte_start + per, t.file_end, "slices tile the tensor");
+            // A 3×3 grid: experts of a row share a y, a column an x.
+            assert_eq!(slices[0].canvas_y, slices[2].canvas_y);
+            assert_eq!(slices[0].canvas_x, slices[3].canvas_x);
+            assert!(slices[3].canvas_y > slices[0].canvas_y);
+        }
+        assert!(!layout.tensors.iter().any(|p| tensors.iter().any(|t| t.shape.len() == 3 && t.name == p.name)));
+    }
+
+    #[test]
+    fn split_and_fused_experts_share_a_layout() {
+        let fused = build(moe_tensors(true, 8, 8));
+        let split = build(moe_tensors(false, 8, 8));
+        // Fused gate_up holds gate and up stacked; split draws them apart, so
+        // compare the down grids, which are the same matrices in both.
+        let pos = |l: &ArchLayout, name: &str| {
+            let p = l.tensors.iter().find(|p| p.name == name).unwrap();
+            (p.disp_w, p.disp_h, p.tensor_rows, p.tensor_cols)
+        };
+        for e in 0..8 {
+            let p = "model.language_model.layers.5.mlp.experts";
+            assert_eq!(
+                pos(&fused, &format!("{p}.down_proj.{e}")),
+                pos(&split, &format!("{p}.{e}.down_proj.weight"))
+            );
+        }
+        // Every split expert tensor is placed exactly once, inside its layer.
+        for l in 0..8u32 {
+            let lb = split.layer_bounds.iter().find(|b| b.layer_idx == l).unwrap();
+            let mine: Vec<_> = split
+                .tensors
+                .iter()
+                .filter(|p| p.name.contains(&format!("layers.{l}.mlp.experts.")))
+                .collect();
+            assert_eq!(mine.len(), 24);
+            for p in mine {
+                assert!(p.canvas_x >= lb.canvas_x && p.canvas_x + p.disp_w <= lb.canvas_x + lb.width);
+                assert!(p.canvas_y >= lb.canvas_y && p.canvas_y + p.disp_h <= lb.canvas_y + lb.height);
+            }
+        }
+    }
+
+    #[test]
+    fn one_layers_table_is_a_top_level_panel_in_shard_order() {
+        let layout = build(moe_tensors(true, 8, 4));
+        let shards: Vec<&PlacedTensor> = layout.tensors.iter().filter(|p| p.name.contains(".shard_")).collect();
+        assert_eq!(shards.len(), 4);
+        // Top-level, side by side, numeric order (10 after 2).
+        let order: Vec<u32> = shards.iter().map(|p| shard_index(&p.name).unwrap()).collect();
+        assert_eq!(order, vec![0, 1, 2, 10]);
+        assert!(shards.iter().all(|p| p.layer_idx.is_none() && p.canvas_y == shards[0].canvas_y));
+        assert!(shards.windows(2).all(|w| w[1].canvas_x > w[0].canvas_x));
+        // One scale for the panel as a unit.
+        assert!(shards.iter().all(|p| p.scale == shards[0].scale));
+        // The layer-1-only key_proj is top-level too, so other layers reserve no slot.
+        let kp = layout.tensors.iter().find(|p| p.name.ends_with("ple.key_proj.weight")).unwrap();
+        assert!(kp.layer_idx.is_none());
+        let l0 = &layout.layer_bounds[0];
+        let l1 = &layout.layer_bounds[1];
+        assert_eq!((l0.width, l0.height), (l1.width, l1.height));
+    }
+
     #[test]
     fn canvas_dimensions_are_power_of_two() {
         // A non-square stack: 11 transformer layers, hidden=384, intermediate=1280.
@@ -1778,6 +2237,19 @@ mod tests {
         let source = synthetic_source(tensors);
         let layout = ArchLayout::try_build(&[source], &[0], &[]).unwrap();
         assert_eq!(layout.detail_depth, 0);
+    }
+
+    #[test]
+    fn experts_and_ngram_tables_get_few_detail_levels() {
+        let tiny = 1e-3;
+        assert_eq!(tensor_detail_depth("model.layers.0.mlp.experts.gate_up_proj.7", tiny), D_MAX_BULK);
+        assert_eq!(tensor_detail_depth("blk.0.ffn_down_exps.weight.7", tiny), D_MAX_BULK);
+        assert_eq!(
+            tensor_detail_depth("model.layers.1.ple.ple_embedding.ngram_embedding.shard_3.weight", tiny),
+            D_MAX_BULK
+        );
+        assert_eq!(tensor_detail_depth("model.embed_tokens.weight", tiny), detail_depth_for_scale(tiny));
+        assert_eq!(tensor_detail_depth("model.layers.0.mlp.experts.down_proj.1", 0.5), 1);
     }
 
     #[test]

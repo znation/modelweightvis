@@ -1,0 +1,79 @@
+
+
+The harbor town woke slowly. Fishing boats knocked against the pier, gulls argued over the night's scraps, and the baker on Quay Street pulled the first trays of rye from an oven older than anyone could remember. By seven the market square was full: crates of mackerel on ice, wheels of sheep's cheese, bundles of dill and sorrel, and a man selling brass compasses that all pointed slightly east of north.
+
+SELECT customer_id, COUNT(*) AS orders, SUM(total_cents) / 100.0 AS revenue
+FROM orders
+WHERE created_at >= DATE '2024-01-01'
+GROUP BY customer_id
+HAVING COUNT(*) > 3
+ORDER BY revenue DESC
+LIMIT 20;
+
+Theorem. For every prime p and integer a not divisible by p, a^(p-1) ≡ 1 (mod p).
+Proof sketch. The residues a, 2a, ..., (p-1)a are distinct modulo p and nonzero, so they are a permutation of 1, 2, ..., p-1. Multiplying them gives a^(p-1) (p-1)! ≡ (p-1)! (mod p), and since (p-1)! is invertible modulo p, the claim follows. ∎
+
+fn merge_sorted(a: &[i32], b: &[i32]) -> Vec<i32> {
+    let (mut i, mut j) = (0, 0);
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    while i < a.len() && j < b.len() {
+        if a[i] <= b[j] { out.push(a[i]); i += 1; } else { out.push(b[j]); j += 1; }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
+Recipe: lentil soup for four. Rinse 250 g of red lentils. Soften one chopped onion, two carrots and a stick of celery in olive oil for ten minutes; add two cloves of garlic, a teaspoon of cumin and half a teaspoon of smoked paprika. Pour in the lentils and 1.2 litres of stock, simmer for twenty-five minutes, then blend half of it and finish with lemon juice and salt.
+
+Le train de nuit pour Vienne partait à vingt-deux heures. Dans le compartiment, une vieille dame tricotait une écharpe rouge, et un étudiant lisait un manuel de chimie organique en soulignant chaque ligne.
+
+Der Gletscher hat sich in den letzten fünfzig Jahren um fast zwei Kilometer zurückgezogen. Wo früher Eis lag, wachsen heute Moose und kleine Weiden.
+
+東京の朝は早い。駅のホームには通勤客が並び、電車は一分の遅れもなく到着する。
+
+La economía de la región depende de la pesca, del turismo en verano y de una pequeña fábrica de conservas que emplea a casi doscientas personas.
+
+Q: A tank holds 1,200 litres and drains at 15 litres per minute while a pump refills it at 9 litres per minute. How long until it is empty?
+A: It loses 15 − 9 = 6 litres per minute, so 1,200 / 6 = 200 minutes, or 3 hours and 20 minutes.
+
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>Status</title></head>
+  <body>
+    <ul id="checks"></ul>
+    <script>
+      fetch('/health').then(r => r.json()).then(list => {
+        for (const c of list) {
+          const li = document.createElement('li');
+          li.textContent = `${c.name}: ${c.ok ? 'ok' : 'failing'}`;
+          document.getElementById('checks').append(li);
+        }
+      });
+    </script>
+  </body>
+</html>
+
+Meeting notes, Tuesday. Attendees: Priya, Tomás, Wen, Ade. 1) The migration to the new billing service slips one week; the blocker is the currency rounding mismatch on refunds. 2) Wen will draft the incident review for last Friday's outage by Thursday. 3) We agreed to freeze the public API until the versioning policy is written down. Action items are in the tracker.
+
+Photosynthesis converts light energy into chemical energy. In the light-dependent reactions, water is split, oxygen is released, and ATP and NADPH are produced; in the Calvin cycle, the enzyme RuBisCO fixes carbon dioxide into three-carbon sugars that the plant builds into glucose, starch and cellulose.
+
+$ git log --oneline -3
+4f2a9c1 Fix off-by-one in the pagination cursor
+9b07e3d Add retry with jitter to the upload client
+1c5d8aa Bump the minimum supported compiler version
+
+The court held that the contract was void for lack of consideration: the promise to "keep the account in good standing" imposed no obligation the defendant did not already owe. The appeal was dismissed with costs.
+
+In 1854 John Snow mapped the cholera deaths around Broad Street in London and traced them to a single public water pump. When the pump handle was removed, the outbreak, already waning, ended, and his map became a founding document of epidemiology.
+
+User: Can you explain what a hash map is, briefly?
+Assistant: A hash map stores key–value pairs. It runs each key through a hash function to pick a bucket, so looking up, inserting or deleting a key takes constant time on average. Collisions, two keys landing in the same bucket, are handled by chaining or by probing for the next free slot.
+
+The derivative of f(x) = x³ sin x is f′(x) = 3x² sin x + x³ cos x, by the product rule. Integrating by parts, ∫ x eˣ dx = x eˣ − eˣ + C.
+
+She tuned the cello, drew the bow across the low C string, and listened to the note fill the empty hall. Outside, rain started again, steady and patient, as if it had all evening.
+
+{"id": 4182, "status": "shipped", "items": [{"sku": "TX-220", "qty": 2}, {"sku": "BL-019", "qty": 1}], "address": {"city": "Lyon", "postcode": "69002"}}
+
+Volcanic islands form over hotspots in the mantle. As the oceanic plate drifts, each island is carried away from the plume and slowly erodes and subsides, which is why the islands of a chain grow older, lower and more weathered with distance from the active volcano.

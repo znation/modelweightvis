@@ -8,13 +8,11 @@
 
 use super::ctx::{Buf, Enc, K};
 use super::forward::{cover, f, u};
-use super::{LinGroup, WgpuEngine};
+use super::{LinAt, LinGroup, WgpuEngine};
 use crate::step::sparse_cbs;
 
 impl WgpuEngine {
-    /// A group's backward from its output gradient `delta` and forward input
-    /// `x`: `g = Wᵀ δ` (or, with `glu` = gate|up, the gradients with respect
-    /// to gate and up when `x` is `silu(gate) · up`), and its bins.
+    /// [`super::lin_bwd`] with this engine's scratch and output.
     #[allow(clippy::too_many_arguments)]
     fn lin_bwd(
         &self,
@@ -26,29 +24,18 @@ impl WgpuEngine {
         g: &Buf,
         glu: Option<&Buf>,
     ) {
-        let (gpart, bq) = (&self.s.gpart, &self.s.bq);
-        self.gpu.dispatch(
+        super::lin_bwd(
+            &self.gpu,
             e,
-            K::LinBwdPartial,
-            &[w, delta, x, gpart, bq],
-            &[u(grp.inn), u(grp.chunk), u(grp.chunks)],
-            (cover(grp.inn, 128), u(grp.tiles())),
-        );
-        let mut params = vec![
-            u(grp.inn),
-            u(grp.tiles()),
-            u32::from(glu.is_some()),
-            u(grp.segs.len()),
-            u(grp.bins_at),
-        ];
-        params.extend(grp.segs.iter().flatten());
-        // Without glu the gate|up array is unread; bind x.
-        self.gpu.dispatch(
-            e,
-            K::LinBwdReduce,
-            &[gpart, bq, g, &self.out, glu.unwrap_or(x)],
-            &params,
-            (cover(grp.inn / 4 + grp.bins, 256), 1),
+            grp,
+            w,
+            delta,
+            x,
+            g,
+            glu,
+            (&self.s.gpart, &self.s.bq, &self.out),
+            LinAt::default(),
+            None,
         );
     }
 

@@ -46,42 +46,139 @@ pub(crate) const MIX_CHUNK: usize = 128;
 /// One backward pass over linear layers that read the same input (q|k|v, o,
 /// gate|up, down: consecutive taps, so their bins are contiguous too).
 pub(crate) struct LinGroup {
-    inn: usize,
+    pub(crate) inn: usize,
     /// Rows per backward chunk; divides every member's rows per bin.
     chunk: usize,
-    chunks: usize,
+    pub(crate) chunks: usize,
     /// Per member: first chunk, chunks per bin row, rb, cb.
     segs: Vec<[u32; 4]>,
-    bins: usize,
+    pub(crate) bins: usize,
     /// Offset of the first member's bins in the step output.
-    bins_at: usize,
+    pub(crate) bins_at: usize,
+}
+
+/// Where a [`lin_bwd`] reads and writes, past the start of each array, and
+/// whether it adds its input gradient to `g` rather than replacing it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LinAt {
+    /// The weight's first element (a multiple of four).
+    pub w: usize,
+    pub delta: usize,
+    /// x, g and gu offsets in elements (multiples of four).
+    pub x: usize,
+    pub g: usize,
+    pub gu: usize,
+    pub acc: bool,
+}
+
+/// An e4m3 weight's block scales for [`lin_bwd`]: the scale array, the
+/// first scale of this matrix, the block size and blocks per block row.
+#[derive(Clone, Copy)]
+pub(crate) struct F8At<'a> {
+    pub scales: &'a Buf,
+    pub first: usize,
+    pub block: (usize, usize),
+    pub per_row: usize,
 }
 
 impl LinGroup {
     fn new(specs: &[TensorBins], taps: std::ops::Range<usize>, bins_at: usize) -> Self {
-        let members = &specs[taps];
-        let rows_per_bin = members.iter().fold(0, |g, s| gcd(g, s.rows / s.rb));
+        let members: Vec<(usize, usize, usize)> =
+            specs[taps.clone()].iter().map(|s| (s.rows, s.rb, s.cb)).collect();
+        Self::of(specs[taps.start].cols, &members, bins_at)
+    }
+
+    /// A group of `inn`-column members, each `(rows, rb, cb)`, stacked by rows.
+    pub(crate) fn of(inn: usize, members: &[(usize, usize, usize)], bins_at: usize) -> Self {
+        let rows_per_bin = members.iter().fold(0, |g, &(rows, rb, _)| gcd(g, rows / rb));
         let chunk = largest_divisor_at_most(rows_per_bin, CHUNK_ROWS);
         let mut segs = Vec::new();
         let mut first = 0;
-        for s in members {
-            segs.push([first, s.rows / s.rb / chunk, s.rb, s.cb].map(|v| v as u32));
-            first += s.rows / chunk;
+        for &(rows, rb, cb) in members {
+            segs.push([first, rows / rb / chunk, rb, cb].map(|v| v as u32));
+            first += rows / chunk;
         }
         Self {
-            inn: members[0].cols,
+            inn,
             chunk,
             chunks: first,
             segs,
-            bins: members.iter().map(TensorBins::len).sum(),
+            bins: members.iter().map(|&(_, rb, cb)| rb * cb).sum(),
             bins_at,
         }
     }
 
     /// Workgroup tiles down the rows: eight chunks each.
-    fn tiles(&self) -> usize {
+    pub(crate) fn tiles(&self) -> usize {
         self.chunks.div_ceil(8)
     }
+
+    /// Lengths of the `gpart` and `bq` scratch this group needs.
+    pub(crate) fn scratch(&self) -> (usize, usize) {
+        (self.tiles() * self.inn, self.chunks * self.inn / 4)
+    }
+}
+
+/// A group's backward from its output gradient `delta` and forward input
+/// `x`: `g = Wᵀ δ` (or, with `glu` = gate|up, the gradients with respect to
+/// gate and up when `x` is `silu(gate) · up`), and its bins into `out`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lin_bwd(
+    gpu: &Gpu,
+    e: &mut ctx::Enc,
+    grp: &LinGroup,
+    w: &Buf,
+    delta: &Buf,
+    x: &Buf,
+    g: &Buf,
+    glu: Option<&Buf>,
+    scratch: (&Buf, &Buf, &Buf),
+    at: LinAt,
+    f8: Option<F8At>,
+) {
+    let (gpart, bq, out) = scratch;
+    let u = |n: usize| n as u32;
+    let mut params = vec![
+        u(grp.inn),
+        u(grp.chunk),
+        u(grp.chunks),
+        u(at.w / 4),
+        u(at.delta),
+        u(at.x / 4),
+    ];
+    let grid = (u(grp.inn.div_ceil(128)), u(grp.tiles()));
+    match f8 {
+        None => gpu.dispatch(e, ctx::K::LinBwdPartial, &[w, delta, x, gpart, bq], &params, grid),
+        Some(q) => {
+            params.extend([u(q.first), u(q.block.0), u(q.block.1), u(q.per_row)]);
+            gpu.dispatch(
+                e,
+                ctx::K::LinBwdPartialF8,
+                &[w, q.scales, delta, x, gpart, bq],
+                &params,
+                grid,
+            );
+        }
+    }
+    let flags = u32::from(glu.is_some()) | u32::from(at.acc) << 1;
+    let mut params = vec![
+        u(grp.inn),
+        u(grp.tiles()),
+        flags,
+        u(grp.segs.len()),
+        u(grp.bins_at),
+        u(at.g / 4),
+        u(at.gu / 4),
+    ];
+    params.extend(grp.segs.iter().flatten());
+    // Without glu the gate|up array is unread; bind x.
+    gpu.dispatch(
+        e,
+        ctx::K::LinBwdReduce,
+        &[gpart, bq, g, out, glu.unwrap_or(x)],
+        &params,
+        (u((grp.inn / 4 + grp.bins).div_ceil(256)), 1),
+    );
 }
 
 fn gcd(a: usize, b: usize) -> usize {
@@ -357,6 +454,7 @@ impl WgpuEngine {
             runner_up,
             margin,
             bins,
+            routes: Vec::new(),
         })
     }
 }

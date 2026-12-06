@@ -6,7 +6,8 @@
 //   acc[j] = sum_{i in chunk k} delta_i W[i, j].
 // Writes the input-gradient partial gpart[tile, j] = sum of the tile's eight
 // acc[j], and the bin partial bq[k, j / 4] = sum over the lane's four columns
-// of x_j acc[j]. P: n (columns), R, chunks. Workgroups (ceil(n / 128), tiles).
+// of x_j acc[j]. P: n (columns), R, chunks, then offsets: W from vec2 woff,
+// delta from doff, x from vec4 xoff. Workgroups (ceil(n / 128), tiles).
 
 const WG: u32 = 256u;
 
@@ -29,12 +30,12 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     let k = wid.y * 8u + sg;
     var acc = vec4<f32>(0.0);
     if (j < n4 && k < nk) {
-        let w0 = k * R * n4 + j;
-        let d0 = k * R;
+        let w0 = p(3u) + k * R * n4 + j;
+        let d0 = p(4u) + k * R;
         for (var i = 0u; i < R; i++) {
             acc += delta[d0 + i] * bf4(W[w0 + i * n4]);
         }
-        bq[k * n4 + j] = dot(acc, x[j]);
+        bq[k * n4 + j] = dot(acc, x[p(5u) + j]);
     }
     sh[tid] = acc;
     workgroupBarrier();

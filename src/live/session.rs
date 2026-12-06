@@ -5,18 +5,18 @@
 use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use candle_core::Device;
 use serde_json::json;
 
-use super::bins::choose_bins;
-use super::codec::{base64, encode_bins};
+use super::bins::{choose_bins, Kind, TensorBins};
+use super::codec::{base64, encode_sparse, le_bytes};
 use super::engine::{self, Engine};
-use super::server::{serve, Hub, Mode, Pace, Prompt, Shared};
+use super::server::{serve, Hub, Mode, Pace, Prompt, Public, Shared};
 use super::step::{Choice, Rng, StepOut};
 use super::text::{Detok, TextCodec};
 use super::viewer;
@@ -25,6 +25,18 @@ use live_engine::labels;
 /// Text the default calibration baseline is measured on (shared with `--probe`).
 const DEFAULT_CALIBRATION: &str = include_str!("../probe/probe_default.txt");
 const CALIBRATION_TOKENS: usize = 400;
+/// Mixture-of-experts models read more: 1,000 tokens route about 31 to each
+/// of 256 experts per layer, and each expert is calibrated on its own.
+const MOE_CALIBRATION: &str = include_str!("../probe/probe_moe.txt");
+const MOE_CALIBRATION_TOKENS: usize = 1000;
+/// A public server's shortest gap between frames (see [`run_prompt`]).
+const PUBLIC_FRAME_GAP: Duration = Duration::from_millis(250);
+/// A public server's longest prompt, in characters, and most waiting prompts.
+const PUBLIC_MAX_CHARS: usize = 4000;
+const PUBLIC_MAX_QUEUE: usize = 16;
+/// Weight, in tokens, of the layer's pooled expert baseline in each
+/// expert's own (see [`conditional_baseline`]).
+const EXPERT_PRIOR_TOKENS: f64 = 8.0;
 
 #[derive(Debug, Clone)]
 pub enum Calibration {
@@ -58,6 +70,9 @@ pub struct LiveOpts {
     pub space: Option<String>,
     /// Light the 3D (`--3d`) viewer instead of the 2D one.
     pub three_d: bool,
+    /// Serve on every interface for a hosted Space: prompts queue, and every
+    /// viewer paces its own view (see [`Public`]).
+    pub public: bool,
 }
 
 /// `rt` runs the viewer render when `opts.viewer` is `None`.
@@ -76,8 +91,9 @@ pub fn run(opts: LiveOpts, rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
             viewer.display()
         );
     }
-    let listener = TcpListener::bind(("127.0.0.1", opts.port))
-        .with_context(|| format!("binding 127.0.0.1:{}", opts.port))?;
+    let host = if opts.public { "0.0.0.0" } else { "127.0.0.1" };
+    let listener = TcpListener::bind((host, opts.port))
+        .with_context(|| format!("binding {host}:{}", opts.port))?;
     let (tx, prompts) = mpsc::channel();
     let shared = Arc::new(Shared {
         viewer: viewer.clone(),
@@ -85,12 +101,15 @@ pub fn run(opts: LiveOpts, rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
         meta: Mutex::new(None),
         prompts: Mutex::new(tx),
         pace: Pace::default(),
+        public: opts
+            .public
+            .then(|| Public::new(PUBLIC_MAX_CHARS, PUBLIC_MAX_QUEUE)),
     });
     let server_state = shared.clone();
     std::thread::spawn(move || serve(listener, server_state));
-    let url = format!("http://127.0.0.1:{}/", opts.port);
+    let url = format!("http://{host}:{}/", opts.port);
     eprintln!("[live] serving {} at {url}", viewer.display());
-    if opts.open {
+    if opts.open && !opts.public {
         open_browser(&url);
     }
     let hub = &shared.hub;
@@ -103,7 +122,7 @@ pub fn run(opts: LiveOpts, rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
         sizes,
         meta,
     } = prepare(&opts, &viewer, &status)?;
-    let stop = text.stop_ids(&engine.cfg().eos_ids);
+    let stop = text.stop_ids(&engine.info().eos_ids);
     *shared.meta.lock().unwrap_or_else(|e| e.into_inner()) =
         Some(Arc::new(meta.to_string().into_bytes()));
     hub.publish(
@@ -114,6 +133,9 @@ pub fn run(opts: LiveOpts, rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
 
     let mut rng = Rng::from_time();
     for prompt in prompts {
+        if let Some(public) = &shared.public {
+            public.started(prompt.id, hub);
+        }
         if !shared.pace.is_current(prompt.epoch) {
             continue; // replaced while queued
         }
@@ -165,9 +187,25 @@ pub(super) fn prepare(
     let device = pick_device(opts.cpu);
     let t0 = Instant::now();
     let (bboxes, bin_px) = viewer_boxes(viewer, opts.bin_px);
-    let mut engine = engine::open(&opts.model, &device, |name, rows, cols, sparse| {
-        choose_bins(rows, cols, labels::bbox_for(&bboxes, name), bin_px, sparse)
-    })?;
+    let mut shown = u64::MAX;
+    let mut progress = |sent: u64, total: u64| {
+        let pct = sent * 100 / total.max(1);
+        if pct != shown {
+            shown = pct;
+            status(
+                "loading",
+                format!("loading {model_name}: {pct}% of {:.1} GB", total as f64 / 1e9),
+            );
+        }
+    };
+    let mut engine = engine::open(
+        &opts.model,
+        &device,
+        |name, rows, cols, sparse| {
+            choose_bins(rows, cols, labels::bbox_for(&bboxes, name), bin_px, sparse)
+        },
+        &mut progress,
+    )?;
     let text = TextCodec::load(&opts.model)?;
     let sizes: Vec<usize> = engine.specs().iter().map(|s| s.len()).collect();
     let unplaced: Vec<&str> = engine
@@ -185,24 +223,35 @@ pub(super) fn prepare(
     }
     eprintln!(
         "[live] {} on {device:?} ({}) in {:.1}s: {} tensors, {} display bins per frame",
-        engine.cfg().architecture,
+        engine.info().architecture,
         engine.label(),
         t0.elapsed().as_secs_f64(),
         sizes.len(),
         sizes.iter().sum::<usize>()
     );
 
-    let (baseline, calibrated) = match &opts.calibration {
-        Calibration::Off => (None, 0),
+    let moe = engine
+        .specs()
+        .iter()
+        .any(|s| matches!(s.kind, Kind::Expert { .. }));
+    let (baseline, calibrated, hits) = match &opts.calibration {
+        Calibration::Off => (None, 0, Vec::new()),
         source => {
             let body = match source {
                 Calibration::File(p) => std::fs::read_to_string(p)
                     .with_context(|| format!("reading {}", p.display()))?,
+                _ if moe => format!("{DEFAULT_CALIBRATION}{MOE_CALIBRATION}"),
                 _ => DEFAULT_CALIBRATION.to_string(),
+            };
+            let limit = if moe {
+                MOE_CALIBRATION_TOKENS
+            } else {
+                CALIBRATION_TOKENS
             };
             status("calibrating", "measuring each bin's baseline".into());
             let t0 = Instant::now();
-            let (mean, n) = calibrate(engine.as_mut(), &text.encode(&body)?, status)?;
+            let (mean, n, hits) =
+                calibrate(engine.as_mut(), &text.encode(&body)?, limit, status)?;
             if n == 0 {
                 // An all-zero baseline would light every bin at full brightness.
                 bail!(
@@ -214,13 +263,21 @@ pub(super) fn prepare(
                 "[live] calibrated on {n} tokens in {:.1}s",
                 t0.elapsed().as_secs_f64()
             );
-            (Some(mean), n)
+            (Some(mean), n, hits)
         }
     };
     let tensors: Vec<_> = engine
         .specs()
         .iter()
-        .map(|s| json!({"name": s.name, "kind": format!("{:?}", s.kind), "rows": s.rows, "cols": s.cols, "rb": s.rb, "cb": s.cb}))
+        .enumerate()
+        .map(|(i, s)| {
+            let mut t = json!({"name": s.name, "kind": format!("{:?}", s.kind), "rows": s.rows, "cols": s.cols, "rb": s.rb, "cb": s.cb});
+            // How many calibration tokens were routed to an expert.
+            if let (Kind::Expert { .. }, Some(&h)) = (s.kind, hits.get(i)) {
+                t["hits"] = h.into();
+            }
+            t
+        })
         .collect();
     let baseline_b64 = baseline
         .map(|b: Vec<f32>| base64(&b.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()));
@@ -230,6 +287,8 @@ pub(super) fn prepare(
         "tensors": tensors,
         "baseline": baseline_b64,
         "calibration_tokens": calibrated,
+        "thinking": text.has_thinking(),
+        "public": opts.public,
     });
     Ok(Prepared {
         engine,
@@ -287,27 +346,104 @@ fn pick_device(cpu: bool) -> Device {
     Device::Cpu
 }
 
-/// Mean |bin| over teacher-forced reading of `ids` (at most [`CALIBRATION_TOKENS`] steps).
+/// Each bin's mean |value| over teacher-forced reading of `ids` (at most
+/// `limit` steps), over the steps that lit its tensor at all (see
+/// [`conditional_baseline`]); also the step count and each tensor's count of
+/// steps that lit it.
 fn calibrate(
     engine: &mut dyn Engine,
     ids: &[u32],
+    limit: usize,
     status: &dyn Fn(&str, String),
-) -> anyhow::Result<(Vec<f32>, usize)> {
-    let ids = &ids[..ids.len().min(CALIBRATION_TOKENS + 1)];
+) -> anyhow::Result<(Vec<f32>, usize, Vec<usize>)> {
+    let ids = &ids[..ids.len().min(limit + 1)];
+    let sizes: Vec<usize> = engine.specs().iter().map(TensorBins::len).collect();
     let mut acc = vec![0f64; engine.total_bins()];
+    let mut hits = vec![0usize; sizes.len()];
     engine.reset();
     let steps = ids.len().saturating_sub(1);
     for (t, w) in ids.windows(2).enumerate() {
         let out = engine.step(w[0], Choice::Forced(w[1]))?;
-        for (a, v) in acc.iter_mut().zip(&out.bins) {
-            *a += v.abs() as f64;
+        let mut off = 0;
+        for (h, &n) in hits.iter_mut().zip(&sizes) {
+            let mut lit = false;
+            for (a, v) in acc[off..off + n].iter_mut().zip(&out.bins[off..off + n]) {
+                lit |= *v != 0.0;
+                *a += v.abs() as f64;
+            }
+            *h += usize::from(lit);
+            off += n;
         }
         if t % 50 == 49 {
             status("calibrating", format!("{}/{steps} tokens", t + 1));
         }
     }
-    let n = steps.max(1) as f64;
-    Ok((acc.iter().map(|a| (a / n) as f32).collect(), steps))
+    let mean = conditional_baseline(engine.specs(), &acc, &hits);
+    Ok((mean, steps, hits))
+}
+
+/// Each bin's baseline from `acc`, its |value| summed over calibration, and
+/// `hits`, each tensor's count of steps that lit it. A tensor's baseline is
+/// its mean over the steps that lit it: a dense tensor's every step, an
+/// expert's the tokens routed to it. An expert's is shrunk toward its
+/// layer's pooled one (the same part of every expert of the layer), worth
+/// [`EXPERT_PRIOR_TOKENS`] tokens, so a rarely routed expert still gets a
+/// sensible baseline.
+fn conditional_baseline(specs: &[TensorBins], acc: &[f64], hits: &[usize]) -> Vec<f32> {
+    let offs: Vec<usize> = specs
+        .iter()
+        .scan(0, |o, s| {
+            *o += s.len();
+            Some(*o - s.len())
+        })
+        .collect();
+    // Each expert group's summed acc and hits.
+    let mut pooled: HashMap<(String, usize), (Vec<f64>, f64)> = HashMap::new();
+    for (i, s) in specs.iter().enumerate() {
+        if let Kind::Expert { expert, .. } = s.kind {
+            let (sum, n) = pooled
+                .entry((expert_group(&s.name, expert), s.len()))
+                .or_insert_with(|| (vec![0.0; s.len()], 0.0));
+            for (a, v) in sum.iter_mut().zip(&acc[offs[i]..offs[i] + s.len()]) {
+                *a += v;
+            }
+            *n += hits[i] as f64;
+        }
+    }
+    let mut out = vec![0f32; acc.len()];
+    for (i, s) in specs.iter().enumerate() {
+        let (a, o, h) = (&acc[offs[i]..offs[i] + s.len()], &mut out[offs[i]..offs[i] + s.len()], hits[i] as f64);
+        match s.kind {
+            Kind::Expert { expert, .. } => {
+                let (sum, n) = &pooled[&(expert_group(&s.name, expert), s.len())];
+                let k = EXPERT_PRIOR_TOKENS;
+                for ((o, a), p) in o.iter_mut().zip(a).zip(sum) {
+                    let prior = if *n > 0.0 { p / n } else { 0.0 };
+                    *o = ((a + k * prior) / (h + k)) as f32;
+                }
+            }
+            _ if h > 0.0 => {
+                for (o, a) in o.iter_mut().zip(a) {
+                    *o = (a / h) as f32;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `name` with its expert number replaced by `*`: the same part of every
+/// expert of a layer (`….experts.gate_up_proj.31` → `….experts.gate_up_proj.*`,
+/// `….experts.31.down_proj.weight` → `….experts.*.down_proj.weight`).
+fn expert_group(name: &str, expert: usize) -> String {
+    let e = expert.to_string();
+    let mut parts: Vec<&str> = name.split('.').collect();
+    let after = parts.iter().position(|p| p.contains("experts")).unwrap_or(0);
+    if let Some(p) = parts.iter().skip(after + 1).position(|p| *p == e) {
+        parts[after + 1 + p] = "*";
+    }
+    parts.join(".")
 }
 
 fn mode_name(mode: Mode) -> &'static str {
@@ -342,6 +478,7 @@ struct Frame {
     margin: f32,
     tps: f64,
     bins: Vec<f32>,
+    routes: Vec<Vec<(u32, f32)>>,
 }
 
 /// The [`Feed`] for connected viewers. Frames are encoded and published on a
@@ -387,10 +524,35 @@ impl Feed for Viewers<'_> {
             margin: out.margin,
             tps: self.rate.tick(),
             bins: out.bins,
+            routes: out.routes,
         };
         // Send fails only if the publisher is gone; nothing left to show then.
         let _ = self.frames.send(frame);
     }
+}
+
+/// Keep, per bin, whichever of `acc` and `new` is larger in magnitude.
+fn merge_max(acc: &mut [f32], new: &[f32]) {
+    for (a, &n) in acc.iter_mut().zip(new) {
+        if n.abs() > a.abs() {
+            *a = n;
+        }
+    }
+}
+
+/// A step's bins as a frame event: the nonzero tensors only (see
+/// [`SparseFrame`]), its arrays as base64 of little-endian values.
+fn frame_json(pos: usize, bins: &[f32], sizes: &[usize]) -> serde_json::Value {
+    let f = encode_sparse(bins, sizes);
+    let codes = |c: &[i8]| base64(&c.iter().map(|&c| c as u8).collect::<Vec<u8>>());
+    json!({
+        "pos": pos,
+        "t": base64(&le_bytes(&f.tensors, u32::to_le_bytes)),
+        "s": base64(&le_bytes(&f.scales, f32::to_le_bytes)),
+        "d": codes(&f.dense),
+        "i": base64(&le_bytes(&f.index, u32::to_le_bytes)),
+        "v": codes(&f.sparse),
+    })
 }
 
 /// Run one prompt, publishing a frame per token. `Ok(false)` when a newer
@@ -410,25 +572,67 @@ fn run_prompt(
     std::thread::scope(|scope| {
         // A short queue: if publishing falls behind, stepping waits for it.
         let (tx, frames) = mpsc::sync_channel::<Frame>(4);
+        // A public server sends remote viewers at most one frame per
+        // PUBLIC_FRAME_GAP, merging the steps between by their largest bins.
+        let gap = if opts.public {
+            PUBLIC_FRAME_GAP
+        } else {
+            Duration::ZERO
+        };
         scope.spawn(move || {
-            for f in frames {
+            let mut pending: Option<(usize, Vec<f32>)> = None;
+            let mut sent = Instant::now();
+            loop {
+                let got = match &pending {
+                    Some(_) => frames.recv_timeout(gap.saturating_sub(sent.elapsed())),
+                    None => frames.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                let f = match got {
+                    Ok(f) => f,
+                    Err(RecvTimeoutError::Timeout) => {
+                        if let Some((pos, bins)) = pending.take() {
+                            hub.publish("frame", &frame_json(pos, &bins, sizes));
+                            sent = Instant::now();
+                        }
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        if let Some((pos, bins)) = pending.take() {
+                            hub.publish("frame", &frame_json(pos, &bins, sizes));
+                        }
+                        break;
+                    }
+                };
                 // The text first, as its own event: a slow viewer may miss a
                 // step's bins but never its text.
                 let margin = f
                     .margin
                     .is_finite()
                     .then(|| (f64::from(f.margin) * 100.0).round() / 100.0);
-                hub.publish(
-                    "token",
-                    &json!({"pos": f.pos, "token": f.token, "marker": f.marker, "chose": f.chose,
-                            "runner_up": f.runner_up, "margin": margin, "tps": f.tps}),
-                );
-                let (scales, codes) = encode_bins(&f.bins, sizes);
-                let bytes: Vec<u8> = codes.iter().map(|&c| c as u8).collect();
-                hub.publish(
-                    "frame",
-                    &json!({"pos": f.pos, "scales": scales, "data": base64(&bytes)}),
-                );
+                let mut tok = json!({"pos": f.pos, "token": f.token, "marker": f.marker, "chose": f.chose,
+                                     "runner_up": f.runner_up, "margin": margin, "tps": f.tps});
+                if !f.routes.is_empty() {
+                    // Per layer, [expert, router weight to 3 places] pairs.
+                    tok["routes"] = f
+                        .routes
+                        .iter()
+                        .map(|l| l.iter().map(|&(e, w)| json!([e, (w * 1000.0).round() / 1000.0])).collect())
+                        .collect::<Vec<serde_json::Value>>()
+                        .into();
+                }
+                hub.publish("token", &tok);
+                match &mut pending {
+                    Some((pos, bins)) => {
+                        *pos = f.pos;
+                        merge_max(bins, &f.bins);
+                    }
+                    None => pending = Some((f.pos, f.bins)),
+                }
+                if sent.elapsed() >= gap {
+                    let (pos, bins) = pending.take().expect("pending");
+                    hub.publish("frame", &frame_json(pos, &bins, sizes));
+                    sent = Instant::now();
+                }
             }
         });
         let mut viewers = Viewers {
@@ -461,7 +665,7 @@ fn step_prompt(
     engine.reset();
     engine.set_profile(log::log_enabled!(log::Level::Debug));
     let mut phases = PhaseLog::default();
-    let limit = engine.cfg().max_positions;
+    let limit = engine.info().max_positions;
     let ids = match prompt.mode {
         Mode::Read => {
             let mut ids = text.encode(&prompt.text)?;
@@ -469,7 +673,7 @@ fn step_prompt(
             ids
         }
         Mode::Generate => {
-            let ids = text.chat_prompt(&prompt.text)?;
+            let ids = text.chat_prompt(&prompt.text, prompt.thinking)?;
             if ids.len().saturating_add(opts.max_tokens) > limit {
                 bail!(
                     "a prompt of {} tokens plus --live-max-tokens exceeds the {limit}-position limit",
@@ -581,6 +785,49 @@ mod tests {
     use crate::live::step::Stepper;
     use crate::live::text::test_codec;
 
+    #[test]
+    fn expert_groups_name_the_same_part_of_every_expert() {
+        assert_eq!(
+            expert_group("model.layers.7.mlp.experts.gate_up_proj.31", 31),
+            "model.layers.7.mlp.experts.gate_up_proj.*"
+        );
+        assert_eq!(
+            expert_group("model.layers.31.mlp.experts.31.down_proj.weight", 31),
+            "model.layers.31.mlp.experts.*.down_proj.weight"
+        );
+    }
+
+    #[test]
+    fn experts_are_calibrated_on_their_routed_tokens_shrunk_to_the_layer() {
+        let spec = |name: &str, kind| TensorBins { name: name.into(), kind, rows: 2, cols: 2, rb: 1, cb: 2 };
+        let ex = |e| Kind::Expert { layer: 0, expert: e };
+        let specs = [
+            spec("dense.weight", Kind::Dense(0)),
+            spec("l.0.experts.down.0", ex(0)),
+            spec("l.0.experts.down.1", ex(1)),
+            spec("l.0.experts.down.2", ex(2)),
+        ];
+        // 100 steps: the dense tensor lit on every one; expert 0 on 80, with
+        // a mean of 2; expert 1 on 20, with a mean of 6; expert 2 never.
+        let acc = [100.0, 300.0, 160.0, 160.0, 120.0, 120.0, 0.0, 0.0];
+        let hits = [100, 80, 20, 0];
+        let b = conditional_baseline(&specs, &acc, &hits);
+        // Pooled over the layer: 280 / 100 = 2.8 per token.
+        let k = EXPERT_PRIOR_TOKENS;
+        let want = [
+            1.0,
+            3.0,
+            ((160.0 + k * 2.8) / (80.0 + k)) as f32,
+            ((120.0 + k * 2.8) / (20.0 + k)) as f32,
+            2.8,
+        ];
+        assert_eq!(b[0], want[0]);
+        assert_eq!(b[1], want[1]);
+        assert!((b[2] - want[2]).abs() < 1e-6 && (b[3] - want[2]).abs() < 1e-6);
+        assert!((b[4] - want[3]).abs() < 1e-6);
+        assert!((b[6] - want[4]).abs() < 1e-6 && (b[7] - want[4]).abs() < 1e-6);
+    }
+
     /// Records frames as (pos, chosen, generated); allows `steps` steps.
     struct Record {
         known: Vec<u32>,
@@ -638,11 +885,14 @@ mod tests {
             out: None,
             space: None,
             three_d: false,
+            public: false,
         };
         let prompt = Prompt {
             mode,
             text: text.into(),
+            thinking: false,
             epoch: 1,
+            id: 0,
         };
         let mut rec = Record {
             known: Vec::new(),

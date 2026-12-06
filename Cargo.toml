@@ -14,7 +14,7 @@ live-engine = { path = "live-engine" }
 # `rev` when picking up arbvis changes. For local co-development against
 # a sibling arbvis checkout, add a `[patch]` block in `.cargo/config.toml`
 # (gitignored) — see README's "Local arbvis co-development" section.
-arbvis = { git = "https://github.com/znation/arbvis", rev = "f15e4e213c6395e46e8fd89f7ac10df1efc4adfa" }
+arbvis = { git = "https://github.com/znation/arbvis", rev = "2b1d3c5d33cca09c35beff25ac3842dbaccc87fa" }
 anyhow = "1"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
@@ -57,6 +57,7 @@ zip = { version = "7.2", default-features = false }
 # threading them through arbvis.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+flate2 = "1"
 image = "0.25"
 indicatif = "0.17"
 memmap2 = "0.9"

@@ -9,6 +9,8 @@ use tokenizers::Tokenizer;
 
 pub struct TextCodec {
     tok: Tokenizer,
+    /// The same tokenizer with special-token matching off, for message text.
+    data: Tokenizer,
     chat: ChatFormat,
     /// Added tokens (`<|im_start|>`, `<think>`, …): template markup rather
     /// than text, which the viewer shows muted.
@@ -26,14 +28,28 @@ enum ChatFormat {
     ChatMl {
         no_think: bool,
     },
+    /// Qwen4's encoder (`encoding_qwen4.py`): a system turn setting the
+    /// reasoning effort, scaffolding and message text tokenized separately
+    /// (the text with control tokens unrecognised), and the reply opened with
+    /// `<think>` (closed at once when thinking is off).
+    Qwen4,
     Plain,
 }
 
 impl TextCodec {
+    /// `tokenizer.json`, or Qwen4's `tokenizer-compat/tokenizer.json` (its
+    /// tokenizer proper is tiktoken's; this file gives the same ids).
     pub fn load(model_dir: &Path) -> anyhow::Result<Self> {
-        let path = model_dir.join("tokenizer.json");
+        let (path, qwen4) = match model_dir.join("tokenizer.json") {
+            p if p.exists() => (p, false),
+            _ => (model_dir.join("tokenizer-compat/tokenizer.json"), true),
+        };
         let bytes = std::fs::read(&path).map_err(|e| anyhow!("loading {}: {e}", path.display()))?;
-        Self::from_bytes(&bytes).map_err(|e| anyhow!("loading {}: {e:#}", path.display()))
+        let mut c = Self::from_bytes(&bytes).map_err(|e| anyhow!("loading {}: {e:#}", path.display()))?;
+        if qwen4 {
+            c.chat = ChatFormat::Qwen4;
+        }
+        Ok(c)
     }
 
     /// From the bytes of a `tokenizer.json`.
@@ -47,7 +63,28 @@ impl TextCodec {
             ChatFormat::Plain
         };
         let markers = tok.get_added_tokens_decoder().keys().copied().collect();
-        Ok(Self { tok, chat, markers })
+        let mut data = tok.clone();
+        data.set_encode_special_tokens(true);
+        Ok(Self {
+            tok,
+            data,
+            chat,
+            markers,
+        })
+    }
+
+    /// Qwen4's prompt format, for a codec built from bytes (tests, browser).
+    pub fn with_qwen4_chat(mut self) -> Self {
+        self.chat = ChatFormat::Qwen4;
+        self
+    }
+
+    /// Whether prompts can turn the model's thinking on and off.
+    pub fn has_thinking(&self) -> bool {
+        matches!(
+            self.chat,
+            ChatFormat::ChatMl { no_think: true } | ChatFormat::Qwen4
+        )
     }
 
     /// Token ids of `text` as written (no BOS/EOS added).
@@ -59,11 +96,15 @@ impl TextCodec {
         Ok(enc.get_ids().to_vec())
     }
 
-    /// Token ids of a single-turn chat prompt ending where the reply starts.
-    pub fn chat_prompt(&self, user: &str) -> anyhow::Result<Vec<u32>> {
+    /// Token ids of a single-turn chat prompt ending where the reply starts,
+    /// with the model's thinking on or off (where it has a switch; see
+    /// [`Self::has_thinking`]).
+    pub fn chat_prompt(&self, user: &str, thinking: bool) -> anyhow::Result<Vec<u32>> {
         match self.chat {
             ChatFormat::ChatMl { no_think } => {
-                let think = if no_think {
+                // Qwen3's template: an empty think block turns thinking off;
+                // with it on, the model opens its own.
+                let think = if no_think && !thinking {
                     "<think>\n\n</think>\n\n"
                 } else {
                     ""
@@ -71,6 +112,28 @@ impl TextCodec {
                 self.encode(&format!(
                     "<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n{think}"
                 ))
+            }
+            ChatFormat::Qwen4 => {
+                let effort = if thinking { "high" } else { "off" };
+                let mut ids = Vec::new();
+                for (text, special) in [
+                    ("<|im_start|>system\n", true),
+                    (&*format!("Reasoning effort is set to {effort}."), false),
+                    ("<|im_end|>\n", true),
+                    ("<|im_start|>user\n", true),
+                    (user, false),
+                    ("<|im_end|>\n", true),
+                    ("<|im_start|>assistant\n", true),
+                    (if thinking { "<think>" } else { "<think></think>" }, true),
+                ] {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let tok = if special { &self.tok } else { &self.data };
+                    let enc = tok.encode(text, false).map_err(|e| anyhow!("tokenizing: {e}"))?;
+                    ids.extend_from_slice(enc.get_ids());
+                }
+                Ok(ids)
             }
             ChatFormat::Plain => self.encode(user),
         }
@@ -171,12 +234,12 @@ mod tests {
     fn chatml_prompt_wraps_the_turn_and_plain_does_not() {
         let c = test_codec(true);
         assert_eq!(c.chat, ChatFormat::ChatMl { no_think: false });
-        assert_eq!(c.chat_prompt("hello").unwrap(), vec![5, 3, 1, 6, 5, 4]);
+        assert_eq!(c.chat_prompt("hello", false).unwrap(), vec![5, 3, 1, 6, 5, 4]);
         assert_eq!(c.stop_ids(&[2, 6]), vec![2, 6]);
         assert!(c.is_marker(5) && !c.is_marker(1));
         assert_eq!(c.token_text(5), "<|im_start|>");
         let p = test_codec(false);
-        assert_eq!(p.chat_prompt("hello world").unwrap(), vec![1, 2]);
+        assert_eq!(p.chat_prompt("hello world", false).unwrap(), vec![1, 2]);
     }
 
     #[test]

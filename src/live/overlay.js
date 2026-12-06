@@ -25,9 +25,17 @@
   // live.js sets window.liveTransport when the model runs in this page;
   // otherwise it is the live server, over HTTP and Server-Sent Events.
   function serverTransport() {
+    // Resolves to the JSON answer; rejects with the server's error.
     function post(path, body) {
       return fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body) }).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); });
+        body: JSON.stringify(body) }).then(function (r) {
+        return r.text().then(function (t) {
+          var j = null;
+          try { j = JSON.parse(t); } catch (e) { /* plain text */ }
+          if (!r.ok) throw new Error((j && j.error) || t || 'HTTP ' + r.status);
+          return j;
+        });
+      });
     }
     return {
       // The server answers meta only after loading + calibrating; poll until then.
@@ -46,7 +54,9 @@
         });
         es.onerror = function () { setStat('disconnected (retrying)'); };
       },
-      prompt: function (text, mode) { return post('live/prompt', { text: text, mode: mode }); },
+      prompt: function (text, mode, thinking) {
+        return post('live/prompt', { text: text, mode: mode, thinking: !!thinking });
+      },
       pace: function (body) { return post('live/pace', body); },
     };
   }
@@ -68,7 +78,11 @@
   var hist = new Uint32Array(HB);
   var thr = { lo: Math.log(2), hi: Math.log(4), init: false };
   var tensors = [];
-  var needsDraw = true, lastFrameAt = 0, frames = 0, matched = 0;
+  // The active set: tensors lit by a recent frame, or still easing out. Only
+  // these hold arrays, are eased and are painted, so a mixture-of-experts
+  // model's thousands of idle experts cost nothing.
+  var act = [];
+  var needsDraw = true, lastFrameAt = 0, frames = 0, matched = 0, moe = false, queueNote = '';
 
   // ---------- views ----------
   // Where the bins are drawn. Each view: boxes() resolves each tensor's box
@@ -107,6 +121,15 @@
     map.on('move zoomend viewreset', function () { needsDraw = true; });
     map.on('zoomstart', function () { cvs.style.opacity = 0; });
     map.on('zoomend', function () { cvs.style.opacity = 1; });
+    // The name of the tensor under the pointer, to the routing line.
+    map.on('mousemove', function (e) {
+      if (!moe) return;
+      var g = geom(), x = e.latlng.lng / g.WW * g.W, y = -e.latlng.lat / g.WH * g.H;
+      for (var i = 0; i < tensors.length; i++) {
+        var b = tensors[i].bbox;
+        if (b && x >= b[0] && x < b[2] && y >= b[1] && y < b[3]) { hoverTensor(tensors[i].name); return; }
+      }
+    });
 
     function paint(t) {
       var fx = t.fx, fy = t.fy, pw = Math.ceil(t.cb / fx), ph = Math.ceil(t.rb / fy);
@@ -159,8 +182,8 @@
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.clearRect(0, 0, size.x, size.y);
         ctx.imageSmoothingEnabled = false;
-        for (var ti = 0; ti < tensors.length; ti++) {
-          var t = tensors[ti];
+        for (var ti = 0; ti < act.length; ti++) {
+          var t = act[ti];
           if (!t.bbox) continue;
           var p0 = toPoint(g, t.bbox[0], t.bbox[1]), p1 = toPoint(g, t.bbox[2], t.bbox[3]);
           var w = p1.x - p0.x, h = p1.y - p0.y;
@@ -228,8 +251,8 @@
         uploadedAt = now;
         var d = glow.data, W = glow.W, H = glow.H, lo = thr.lo, span = thr.hi - thr.lo;
         d.fill(0);
-        for (var ti = 0; ti < tensors.length; ti++) {
-          var t = tensors[ti], b = t.bbox;
+        for (var ti = 0; ti < act.length; ti++) {
+          var t = act[ti], b = t.bbox;
           if (!b) continue;
           var bw = (b.x1 - b.x0) / t.cb, bh = (b.y1 - b.y0) / t.rb, base = b.k * W * H;
           for (var r = 0; r < t.rb; r++) {
@@ -272,6 +295,7 @@
     '#live-text span.cur{outline:1px solid rgb(255,200,60)}' +
     '#live-text span.miss{text-decoration:underline dotted rgba(255,110,110,.5)}' +
     '#live-hud label{display:flex;align-items:center;gap:6px;color:#aaa}#live-hud input[type=range]{flex:1}' +
+    '#live-route{color:#ccc;white-space:normal}#live-hud input[type=number]{background:#111;color:#eee;border:1px solid #444}' +
     '#live-stat{color:#888;margin-top:2px}#live-now{color:#aaa;min-height:1.45em}' +
     '#live-now b.g{color:rgb(70,255,130)}#live-now b.r{color:rgb(255,70,70)}' +
     '#live-load{background:#3a2c08;border:1px solid #b8860b;color:#ffd77a;border-radius:3px;padding:6px 8px;' +
@@ -315,6 +339,11 @@
   var ta = el('textarea', { placeholder: PROMPT_HINT });
   var bGen = el('button', {}, 'Generate');
   var bRead = el('button', {}, 'Read as text');
+  // Shown once meta says the model has a thinking switch (off by default).
+  var thinkLbl = el('label', { title: 'Let the model think before it answers' }, 'think');
+  var thinkIn = el('input', { type: 'checkbox' });
+  thinkLbl.appendChild(thinkIn);
+  thinkLbl.style.display = 'none';
   var text = el('div', { id: 'live-text' });
   // Playback: steps per second (0 = as fast as the model runs), pause, step.
   var RATES = [1, 2, 4, 8, 16, 32, 0];
@@ -338,8 +367,18 @@
   var dimIn = el('input', { type: 'range', min: '0', max: '100', step: '5', value: String(cfg.dim) });
   var dimVal = el('span', {}, cfg.dim + '% bright');
   dimLbl.appendChild(dimIn); dimLbl.appendChild(dimVal);
+  // Routing (mixture-of-experts models): a layer's routed experts on the
+  // latest token, with router weights and how many of the last `smooth`
+  // tokens each was routed. The layer follows the pointer on the 2D map.
+  var routeLbl = el('label', {}, 'layer');
+  var routeIn = el('input', { type: 'number', min: '0', value: '0', style: 'width:4em' });
+  var routeTxt = el('span', { id: 'live-route' }, '');
+  routeLbl.appendChild(routeIn); routeLbl.appendChild(routeTxt);
+  routeLbl.style.display = 'none';
+  routeLbl.title = 'experts routed on the latest token: router weight (routed in the last smooth tokens)';
+  routeIn.addEventListener('input', showRoutes);
   var stat = el('div', { id: 'live-stat' }, 'connecting…');
-  [loadBox, decision, ta, bGen, bRead, text, paceLbl, tauLbl, gainLbl, dimLbl, stat].forEach(function (n) { hud.appendChild(n); });
+  [loadBox, decision, ta, bGen, bRead, thinkLbl, text, routeLbl, paceLbl, tauLbl, gainLbl, dimLbl, stat].forEach(function (n) { hud.appendChild(n); });
   document.body.appendChild(hud);
   view.guard(hud);
   if (view.is3d) hud.className = 'v3d';
@@ -359,7 +398,42 @@
   function send(mode) {
     var v = ta.value;
     if (!v.trim()) return;
-    transport.prompt(v, mode).catch(function (e) { setStat('prompt rejected: ' + e.message); });
+    transport.prompt(v, mode, thinkIn.checked).then(function (r) {
+      if (r && r.id) { myPrompt = r.id; showQueue(); }
+    }).catch(function (e) { setStat('prompt rejected: ' + e.message); });
+  }
+
+  // ---------- a public server ----------
+  // Every visitor watches one stream: prompts wait in a queue, and pacing is
+  // this viewer's own, over the frames it buffers (at most LOCAL_BUF).
+  var publicMode = false, myPrompt = 0, waiting = [];
+  var LOCAL_BUF = 64, local = { rate: 0, paused: false, steps: 0, buf: [], at: 0 };
+  function onQueue(q) { waiting = q.waiting || []; showQueue(); }
+  function showQueue() {
+    var i = waiting.indexOf(myPrompt);
+    queueNote = i < 0 ? '' : i === 0 ? 'your prompt is next' : 'your prompt is ' + (i + 1) + ' in line';
+    refreshStat();
+  }
+  function frameIn(fr) {
+    if (!publicMode) return onFrame(fr);
+    local.buf.push(fr);
+    if (local.buf.length > LOCAL_BUF) local.buf.shift();
+  }
+  // From draw(): apply the buffered frames this viewer's pace allows.
+  function playLocal(now) {
+    if (!local.buf.length) return;
+    if (local.paused) {
+      while (local.steps > 0 && local.buf.length) { local.steps--; onFrame(local.buf.shift()); }
+      return;
+    }
+    if (local.rate <= 0) { while (local.buf.length) onFrame(local.buf.shift()); return; }
+    if (now - local.at >= 1000 / local.rate) { local.at = now; onFrame(local.buf.shift()); }
+  }
+  function paceLocal(body) {
+    if (body.rate != null) local.rate = body.rate;
+    if (body.paused != null) { local.paused = body.paused; local.steps = 0; }
+    if (body.step && local.paused) local.steps++;
+    onPace({ rate: local.rate, paused: local.paused });
   }
   bGen.addEventListener('click', function () { send('generate'); });
   bRead.addEventListener('click', function () { send('read'); });
@@ -367,6 +441,7 @@
   var paused = false;
   function rateLabel(r) { return r > 0 ? r + ' tok/s' : 'max'; }
   function pace(body) {
+    if (publicMode) return paceLocal(body);
     transport.pace(body).catch(function (e) { setStat('pace failed: ' + e.message); });
   }
   paceIn.addEventListener('input', function () { paceVal.textContent = rateLabel(RATES[+paceIn.value]); });
@@ -412,8 +487,8 @@
   var statState = 'connecting';
   function setStat(s) { statState = s; refreshStat(); }
   function refreshStat() {
-    stat.textContent = statState + (paused ? ' · paused' : '') + ' · ' + matched + '/' + tensors.length +
-      ' tensors on map · ' + frames + ' frames' + (tps && !paused ? ' · ' + tps + ' tok/s' : '');
+    stat.textContent = statState + (queueNote ? ' · ' + queueNote : '') + (paused ? ' · paused' : '') + ' · ' + matched + '/' + tensors.length +
+      ' tensors on map · ' + (moe ? act.length + ' active · ' : '') + frames + ' frames' + (tps && !paused ? ' · ' + tps + ' tok/s' : '');
   }
 
   // ---------- data ----------
@@ -425,8 +500,11 @@
 
   // `bbox`: each tensor's box in the view (see views).
   function init(meta, bbox) {
+    if (meta.thinking) thinkLbl.style.display = '';
+    publicMode = !!meta.public;
     var base = meta.baseline ? new Float32Array(b64bytes(meta.baseline).buffer) : null;
     var off = 0;
+    moe = meta.tensors.some(function (m) { return /^Expert/.test(m.kind || ''); });
     tensors = meta.tensors.map(function (m) {
       var n = m.rb * m.cb;
       var bb = bbox[m.name];
@@ -435,11 +513,11 @@
       }
       var t = {
         name: m.name, rb: m.rb, cb: m.cb, n: n, off: off, bbox: bb || null,
-        // abs / sig: per-token smoothed targets; dAbs / dSig: what is drawn,
-        // eased toward the targets every animation frame for 60 fps motion.
-        abs: new Float32Array(n), sig: new Float32Array(n),
-        dAbs: new Float32Array(n), dSig: new Float32Array(n), lr: new Float32Array(n),
-        base: base ? base.subarray(off, off + n) : new Float32Array(n),
+        // While active (see activate): abs / sig, the smoothed per-token
+        // targets; dAbs / dSig, what is drawn, eased toward the targets every
+        // animation frame for 60 fps motion; lr, ln(dAbs / base).
+        abs: null, sig: null, dAbs: null, dSig: null, lr: null, on: false, stamp: -1, hits: 0,
+        base: base ? base.subarray(off, off + n) : null,
         learnBase: !base, seen: 0, eps: 1e-12,
         // fx / fy: bins per painted pixel when the tensor is drawn smaller than
         // its bin grid (max-pooled, so a lit bin never vanishes when zoomed out).
@@ -453,46 +531,121 @@
       off += n;
       return t;
     });
-    window.__live = { tensors: tensors, cfg: cfg };  // debugging handle
+    window.__live = { tensors: tensors, act: function () { return act; }, cfg: cfg };  // debugging handle
     matched = tensors.filter(function (t) { return t.bbox; }).length;
     var missing = tensors.filter(function (t) { return !t.bbox; }).map(function (t) { return t.name; });
     if (missing.length) console.warn('[live] tensors with no box in the viewer:', missing);
     refreshStat();
   }
 
-  // One step's importance bins: fold them into every tensor's moving averages.
-  // A new text restarts the averages; the first frames get larger steps
-  // (1/n for the n-th) so its first picture is not drowned in zeros.
+  function activate(t) {
+    if (t.on) return;
+    t.on = true; t.hits = 0; t.dirty = true;
+    act.push(t);
+    t.abs = new Float32Array(t.n); t.sig = new Float32Array(t.n);
+    t.dAbs = new Float32Array(t.n); t.dSig = new Float32Array(t.n); t.lr = new Float32Array(t.n);
+    if (!t.base) t.base = new Float32Array(t.n);
+  }
+  // Drop a tensor that shows nothing and has no target left (a learned
+  // baseline is kept).
+  function release(t) {
+    t.on = false;
+    t.abs = t.sig = t.dAbs = t.dSig = t.lr = null;
+    t.cvs = t.ctx = t.img = null;
+  }
+
+  // Fold one frame's codes q (m: the tensor's scale) into t's averages, with
+  // step a. A tensor's own first frames take larger steps (1/n for its n-th),
+  // so an expert routed one token shows that token, not a fraction of it.
+  function fold(t, q, m, a, aBase) {
+    activate(t);
+    t.stamp = frames;
+    t.seen++; t.hits++;
+    var at = Math.max(a, 1 / t.hits);
+    for (var i = 0; i < t.n; i++) {
+      var code = q[i], v = 0;
+      if (code > 0) v = m * POW[code];
+      else if (code < 0) v = -m * POW[-code];
+      var av = v < 0 ? -v : v;
+      t.abs[i] += at * (av - t.abs[i]);
+      t.sig[i] += at * (v - t.sig[i]);
+      if (t.learnBase) t.base[i] += (t.seen === 1 ? 1 : aBase) * (av - t.base[i]);
+    }
+    if (t.learnBase) {
+      var s = 0;
+      for (var j = 0; j < t.n; j++) s += t.base[j];
+      t.eps = Math.max(1e-3 * s / t.n, 1e-12);
+    }
+    t.dirty = true;
+  }
+
+  // One step's importance bins: fold them into the moving averages. A new
+  // text restarts the averages; the first frames get larger steps (1/n for
+  // the n-th) so its first picture is not drowned in zeros. Frames from the
+  // server list only their nonzero tensors (live-engine's SparseFrame);
+  // active tensors a frame leaves out fade as if it were zero.
   function onFrame(fr) {
     if (!tensors.length) return;  // before init
-    // In this page the codes come as an Int8Array; from the server, as base64.
-    var q = fr.codes || new Int8Array(b64bytes(fr.data).buffer);
     since++;
     var a = Math.max(1 / cfg.tau, 1 / since), aBase = 1 / 400;
-    for (var ti = 0; ti < tensors.length; ti++) {
-      var t = tensors[ti], m = fr.scales[ti], o = t.off;
-      t.seen++;
-      for (var i = 0; i < t.n; i++) {
-        var code = q[o + i], v = 0;
-        if (code > 0) v = m * POW[code];
-        else if (code < 0) v = -m * POW[-code];
-        var av = v < 0 ? -v : v;
-        t.abs[i] += a * (av - t.abs[i]);
-        t.sig[i] += a * (v - t.sig[i]);
-        if (t.learnBase) t.base[i] += (t.seen === 1 ? 1 : aBase) * (av - t.base[i]);
+    if (fr.t != null) {
+      var ids = new Uint32Array(b64bytes(fr.t).buffer), sc = new Float32Array(b64bytes(fr.s).buffer);
+      var dense = new Int8Array(b64bytes(fr.d).buffer), ix = new Uint32Array(b64bytes(fr.i).buffer);
+      var sv = new Int8Array(b64bytes(fr.v).buffer), d = 0, x = 0, v = 0;
+      for (var k = 0; k < ids.length; k++) {
+        var t = tensors[ids[k] & 0x7fffffff];
+        if (!t) continue;
+        var q;
+        if (ids[k] >>> 31) {
+          q = new Int8Array(t.n);
+          for (var e = 0, cnt = ix[x++]; e < cnt; e++) q[ix[x++]] = sv[v++];
+        } else {
+          q = dense.subarray(d, d + t.n);
+          d += t.n;
+        }
+        fold(t, q, sc[k], a, aBase);
       }
-      if (t.learnBase) {
-        var s = 0;
-        for (var j = 0; j < t.n; j++) s += t.base[j];
-        t.eps = Math.max(1e-3 * s / t.n, 1e-12);
+    } else {
+      // In this page the codes come as an Int8Array; from the server, as base64.
+      var all = fr.codes || new Int8Array(b64bytes(fr.data).buffer);
+      for (var ti = 0; ti < tensors.length; ti++) {
+        var u = tensors[ti];
+        fold(u, all.subarray(u.off, u.off + u.n), fr.scales[ti], a, aBase);
       }
-      t.dirty = true;
+    }
+    for (var n = 0; n < act.length; n++) {
+      var w = act[n];
+      if (w.stamp === frames) continue;
+      for (var i = 0; i < w.n; i++) { w.abs[i] *= 1 - a; w.sig[i] *= 1 - a; }
+      w.dirty = true;
     }
     frames++;
     lastFrameAt = performance.now();
     needsDraw = true;
     textFrame(fr.pos + 1, a);
     refreshStat();
+  }
+
+  // ---------- routing ----------
+  var routeHist = [];  // the routes of the last `smooth` tokens, oldest first
+  function onRoutes(r) {
+    routeHist.push(r);
+    while (routeHist.length > cfg.tau) routeHist.shift();
+    if (routeLbl.style.display) { routeLbl.style.display = ''; routeIn.max = String(r.length - 1); }
+    showRoutes();
+  }
+  function hoverTensor(name) {
+    var m = /layers\.(\d+)\./.exec(name);
+    if (m && routeIn.value !== m[1]) { routeIn.value = m[1]; showRoutes(); }
+  }
+  function showRoutes() {
+    var last = routeHist[routeHist.length - 1], l = +routeIn.value;
+    if (!last || !last[l]) { routeTxt.textContent = ''; return; }
+    routeTxt.textContent = last[l].map(function (p) {
+      var n = 0;
+      routeHist.forEach(function (r) { if (r[l] && r[l].some(function (q) { return q[0] === p[0]; })) n++; });
+      return 'e' + p[0] + ' ' + p[1].toFixed(2) + ' (' + n + ')';
+    }).join(' · ');
   }
 
   // ---------- text ----------
@@ -559,7 +712,7 @@
     showKey();
     // Restart the map's averages too: the old text eases out as the new one
     // arrives, instead of lingering for `smooth` tokens.
-    tensors.forEach(function (t) { t.abs.fill(0); t.sig.fill(0); });
+    act.forEach(function (t) { t.abs.fill(0); t.sig.fill(0); t.hits = 0; });
     if (frames > 0) lastFrameAt = performance.now();
   }
 
@@ -569,6 +722,7 @@
     var j = tk.pos + 1;
     if (tk.token != null && j === toks.length) addToken(tk.token, tk.marker);
     showDecision(tk);
+    if (tk.routes) onRoutes(tk.routes);
     tps = tk.tps || 0;
     refreshStat();
     if (j >= toks.length) return;  // joined mid-run: this text's start is missing
@@ -623,8 +777,8 @@
   function updateContrast(snap, freeze) {
     hist.fill(0);
     var total = 0, scale = HB / (HHI - HLO);
-    for (var ti = 0; ti < tensors.length; ti++) {
-      var t = tensors[ti];
+    for (var ti = 0; ti < act.length; ti++) {
+      var t = act[ti];
       for (var i = 0; i < t.n; i++) {
         var v = Math.log((t.dAbs[i] + t.eps) / (t.base[i] + t.eps));
         t.lr[i] = v;
@@ -650,21 +804,28 @@
   function draw() {
     requestAnimationFrame(draw);
     var now = performance.now();
+    if (publicMode) playLocal(now);
     var idle = frames > 0 && !paused && now - lastFrameAt > cfg.idleFadeMs;
     if (!idle) fading = true;  // re-arm the fade for the next pause
     var animate = frames > 0 && (now - lastFrameAt < 600 || (idle && fading));
     if (animate) {
-      var lit = false;
-      for (var ti = 0; ti < tensors.length; ti++) {
-        var t = tensors[ti];
+      var lit = false, keep = [];
+      for (var ti = 0; ti < act.length; ti++) {
+        var t = act[ti], shows = false;
         for (var i = 0; i < t.n; i++) {
           if (idle) t.abs[i] *= 0.95;  // fade out once tokens stop arriving
           t.dAbs[i] += EASE * (t.abs[i] - t.dAbs[i]);
           t.dSig[i] += EASE * (t.sig[i] - t.dSig[i]);
-          if (t.dAbs[i] > t.base[i]) lit = true;
+          if (t.dAbs[i] > t.base[i] || t.abs[i] > t.base[i]) shows = true;
         }
         t.dirty = true;
+        // A bin is lit only above its baseline, and absent frames only lower
+        // the targets, so a tensor left out of the last frame with nothing
+        // above its baseline stays dark until a frame lists it again.
+        if (shows || t.stamp === frames - 1) { keep.push(t); lit = lit || shows; }
+        else release(t);
       }
+      act = keep;
       if (idle && !lit) fading = false;
       updateContrast(false, idle);
       needsDraw = true;
@@ -681,7 +842,8 @@
     showLoad();
     transport.subscribe({
       token: onToken,
-      frame: onFrame,
+      frame: frameIn,
+      queue: onQueue,
       status: onStatus,
       prompt: onPrompt,
       pace: onPace,

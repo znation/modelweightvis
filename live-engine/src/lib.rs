@@ -15,6 +15,8 @@ pub mod codec;
 pub mod config;
 pub mod gpu;
 pub mod labels;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod qwen4;
 pub mod shapes;
 pub mod step;
 pub mod text;
