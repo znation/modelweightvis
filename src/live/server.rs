@@ -3,7 +3,7 @@
 //! Server-Sent Events frame stream, and accepts prompts and playback controls.
 //! One thread per connection; bound to 127.0.0.1 only.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -366,10 +366,7 @@ fn handle(mut s: TcpStream, sh: &Shared) -> io::Result<()> {
             ),
         },
         ("GET", path) => match static_path(&sh.viewer, path) {
-            Some(file) => match std::fs::read(&file) {
-                Ok(bytes) => respond(&mut s, 200, content_type(&file), &bytes),
-                Err(_) => respond(&mut s, 404, "text/plain", b"not found"),
-            },
+            Some(file) => serve_file(&mut s, &file, req.header("range")),
             None => respond(&mut s, 404, "text/plain", b"not found"),
         },
         _ => respond(&mut s, 405, "text/plain", b"method not allowed"),
@@ -448,6 +445,68 @@ fn respond(s: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> io::Result
     s.write_all(head.as_bytes())?;
     s.write_all(body)?;
     s.flush()
+}
+
+/// Send `file`, or the single byte range a `Range: bytes=a-b` header asks for
+/// (206; the 3D viewer streams its bricks this way), copied in chunks rather
+/// than read whole: a 3D viewer's brick pool can be gigabytes.
+fn serve_file(s: &mut TcpStream, file: &Path, range: Option<&str>) -> io::Result<()> {
+    let Ok(mut f) = std::fs::File::open(file) else {
+        return respond(s, 404, "text/plain", b"not found");
+    };
+    let size = f.metadata()?.len();
+    let (code, start, len) = match range.map(|r| byte_range(r, size)) {
+        None | Some(Ok(None)) => (200, 0, size),
+        Some(Ok(Some((a, b)))) => (206, a, b - a + 1),
+        Some(Err(())) => {
+            let head = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            return s.write_all(head.as_bytes());
+        }
+    };
+    let mut head = format!(
+        "HTTP/1.1 {code} {}\r\nContent-Type: {}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n",
+        if code == 206 { "Partial Content" } else { "OK" },
+        content_type(file),
+    );
+    if code == 206 {
+        head += &format!(
+            "Content-Range: bytes {start}-{}/{size}\r\n",
+            start + len - 1
+        );
+    }
+    head += "\r\n";
+    s.write_all(head.as_bytes())?;
+    f.seek(io::SeekFrom::Start(start))?;
+    io::copy(&mut f.take(len), s)?;
+    s.flush()
+}
+
+/// The inclusive byte range a single-range `Range` header asks of a `size`-byte
+/// file, clamped to the file: `Ok(None)` for a header this server ignores
+/// (sending the whole file), `Err` when the range starts past the end.
+fn byte_range(header: &str, size: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some(spec) = header.trim().strip_prefix("bytes=") else {
+        return Ok(None);
+    };
+    let Some((a, b)) = spec.split_once('-').filter(|_| !spec.contains(',')) else {
+        return Ok(None);
+    };
+    let (a, b) = (a.trim(), b.trim());
+    let range = match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(a), Ok(b)) if a <= b => (a, b.min(size.saturating_sub(1))),
+        (Ok(a), Err(_)) if b.is_empty() => (a, size.saturating_sub(1)),
+        // A suffix: the last `b` bytes.
+        (Err(_), Ok(n)) if a.is_empty() && n > 0 => {
+            (size.saturating_sub(n), size.saturating_sub(1))
+        }
+        _ => return Ok(None),
+    };
+    if range.0 >= size {
+        return Err(());
+    }
+    Ok(Some(range))
 }
 
 fn stream(mut s: TcpStream, hub: &Hub) -> io::Result<()> {
@@ -590,6 +649,41 @@ mod tests {
             .map(|(_, b)| b.to_string())
             .unwrap_or_default();
         (code, body)
+    }
+
+    #[test]
+    fn byte_ranges_parse_clamp_and_refuse_past_the_end() {
+        assert_eq!(byte_range("bytes=2-5", 10), Ok(Some((2, 5))));
+        assert_eq!(
+            byte_range("bytes=8-99", 10),
+            Ok(Some((8, 9))),
+            "clamped at EOF"
+        );
+        assert_eq!(byte_range("bytes=7-", 10), Ok(Some((7, 9))));
+        assert_eq!(byte_range("bytes=-3", 10), Ok(Some((7, 9))));
+        assert_eq!(byte_range("bytes=10-12", 10), Err(()));
+        for ignored in [
+            "items=1-2",
+            "bytes=1-2,4-5",
+            "bytes=5-2",
+            "bytes=x-y",
+            "bytes=-0",
+        ] {
+            assert_eq!(byte_range(ignored, 10), Ok(None), "{ignored}");
+        }
+    }
+
+    #[test]
+    fn serves_a_byte_range_of_a_viewer_file() {
+        let viewer = tempfile::tempdir().unwrap();
+        std::fs::write(viewer.path().join("index.html"), "<body></body>").unwrap();
+        std::fs::write(viewer.path().join("bricks.bin"), b"0123456789").unwrap();
+        let (port, _, _) = start(viewer.path());
+        let get = |range: &str| request(port, &format!("GET /bricks.bin HTTP/1.1\r\n{range}\r\n"));
+        assert_eq!(get("Range: bytes=2-5\r\n"), (206, "2345".into()));
+        assert_eq!(get("Range: bytes=8-100\r\n"), (206, "89".into()));
+        assert_eq!(get(""), (200, "0123456789".into()));
+        assert_eq!(get("Range: bytes=20-30\r\n").0, 416);
     }
 
     #[test]

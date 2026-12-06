@@ -15,15 +15,20 @@ use tokio::runtime::Runtime;
 use crate::ModelArgs;
 
 /// The viewer for `model`, at `$TMPDIR/modelweightvis-live/<checkpoint>/<render>`:
-/// one directory per checkpoint path, holding the one render that matches the
-/// checkpoint's files (and this binary) now. Renders it when there is none.
-pub fn cached(model: &Path, title: &str, rt: &Runtime) -> anyhow::Result<PathBuf> {
+/// one directory per checkpoint path and viewer (2D, or 3D with `three_d`),
+/// holding the one render that matches the checkpoint's files (and this
+/// binary) now. Renders it when there is none.
+pub fn cached(model: &Path, title: &str, three_d: bool, rt: &Runtime) -> anyhow::Result<PathBuf> {
     let model = model
         .canonicalize()
         .with_context(|| model.display().to_string())?;
     let root = std::env::temp_dir()
         .join("modelweightvis-live")
-        .join(hex(&model));
+        .join(if three_d {
+            hex(&(&model, "3d"))
+        } else {
+            hex(&model)
+        });
     let dir = root.join(hex(&render_key(&model)?));
     if is_viewer(&dir) {
         eprintln!("[live] reusing the viewer in {}", dir.display());
@@ -42,7 +47,7 @@ pub fn cached(model: &Path, title: &str, rt: &Runtime) -> anyhow::Result<PathBuf
         "[live] rendering the viewer into {} (once per checkpoint)",
         dir.display()
     );
-    let rendered = render(&model, title, &tmp, rt).and_then(|()| {
+    let rendered = render(&model, title, &tmp, three_d, rt).and_then(|()| {
         anyhow::ensure!(
             is_viewer(&tmp),
             "the render left no viewer in {}",
@@ -57,9 +62,15 @@ pub fn cached(model: &Path, title: &str, rt: &Runtime) -> anyhow::Result<PathBuf
     Ok(dir)
 }
 
-/// `modelweightvis MODEL --out OUT --title TITLE`, in process.
-pub(super) fn render(model: &Path, title: &str, out: &Path, rt: &Runtime) -> anyhow::Result<()> {
-    let argv: [OsString; 6] = [
+/// `modelweightvis MODEL --out OUT --title TITLE [--3d]`, in process.
+pub(super) fn render(
+    model: &Path,
+    title: &str,
+    out: &Path,
+    three_d: bool,
+    rt: &Runtime,
+) -> anyhow::Result<()> {
+    let mut argv: Vec<OsString> = vec![
         "modelweightvis".into(),
         model.into(),
         "--out".into(),
@@ -67,14 +78,19 @@ pub(super) fn render(model: &Path, title: &str, out: &Path, rt: &Runtime) -> any
         "--title".into(),
         title.into(),
     ];
+    if three_d {
+        argv.push("--3d".into());
+    }
     let args = ModelArgs::try_parse_from(argv)?;
     let mut registry = arbvis::Registry::with_defaults();
     crate::register_all(&mut registry, &args);
     rt.block_on(arbvis::run(args.into_arbvis_args(), registry))
 }
 
+/// A rendered viewer: index.html plus labels.json (2D) or meta.json (3D).
 pub(super) fn is_viewer(dir: &Path) -> bool {
-    dir.join("index.html").is_file() && dir.join("labels.json").is_file()
+    dir.join("index.html").is_file()
+        && (dir.join("labels.json").is_file() || dir.join("meta.json").is_file())
 }
 
 /// Changes when any file of the checkpoint, or this binary, does.

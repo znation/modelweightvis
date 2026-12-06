@@ -12,14 +12,11 @@
 // its bins as a `frame` event (dropped for a viewer that falls behind). The
 // token of the latest frame on the map is outlined, and every scored token
 // glows with the share its frame still has in the map's smoothed picture.
-// Relies on the viewer's globals: `map` plus either WIDTH/HEIGHT/WORLD_W/
-// WORLD_H (single-scene) or `activeScene` (multi-scene).
+// Two viewers (see "views"): the 2D one, through its globals (`map` plus
+// either WIDTH/HEIGHT/WORLD_W/WORLD_H or `activeScene`), and the 3D (`--3d`)
+// one, through arbvis's window.arbvisVolume glow API.
 (function () {
   'use strict';
-  if (typeof map === 'undefined' || typeof L === 'undefined') {
-    console.error('[live] no Leaflet map on this page; overlay disabled');
-    return;
-  }
 
   // ---------- transport ----------
   // How the overlay talks to the session: meta() resolves with the session
@@ -73,43 +70,197 @@
   var tensors = [];
   var needsDraw = true, lastFrameAt = 0, frames = 0, matched = 0;
 
-  // ---------- geometry ----------
-  function geom() {
-    if (typeof activeScene !== 'undefined' && activeScene) {
-      return { W: activeScene.width, H: activeScene.height, WW: activeScene.world_w, WH: activeScene.world_h };
+  // ---------- views ----------
+  // Where the bins are drawn. Each view: boxes() resolves each tensor's box
+  // by name; dim(pct) sets the brightness of the weights underneath;
+  // guard(hud) keeps HUD input off the viewer; render() draws the tensors'
+  // current state (lr: ln ratio to baseline, dSig: sign) at the contrast thr.
+  function leafletView() {
+    // geometry
+    function geom() {
+      if (typeof activeScene !== 'undefined' && activeScene) {
+        return { W: activeScene.width, H: activeScene.height, WW: activeScene.world_w, WH: activeScene.world_h };
+      }
+      return { W: WIDTH, H: HEIGHT, WW: WORLD_W, WH: WORLD_H };
     }
-    return { W: WIDTH, H: HEIGHT, WW: WORLD_W, WH: WORLD_H };
-  }
-  function toPoint(g, x, y) {
-    return map.latLngToContainerPoint([-(y / g.H) * g.WH, (x / g.W) * g.WW]);
+    function toPoint(g, x, y) {
+      return map.latLngToContainerPoint([-(y / g.H) * g.WH, (x / g.W) * g.WW]);
+    }
+
+    // overlay canvas
+    var cvs = document.createElement('canvas');
+    cvs.style.cssText = 'position:absolute;left:0;top:0;pointer-events:none;z-index:450;';
+    map.getContainer().appendChild(cvs);
+    var ctx = cvs.getContext('2d');
+    var dpr = 1;
+    function resize() {
+      var s = map.getSize();
+      dpr = window.devicePixelRatio || 1;
+      cvs.width = Math.round(s.x * dpr);
+      cvs.height = Math.round(s.y * dpr);
+      cvs.style.width = s.x + 'px';
+      cvs.style.height = s.y + 'px';
+      needsDraw = true;
+    }
+    resize();
+    map.on('resize', resize);
+    map.on('move zoomend viewreset', function () { needsDraw = true; });
+    map.on('zoomstart', function () { cvs.style.opacity = 0; });
+    map.on('zoomend', function () { cvs.style.opacity = 1; });
+
+    function paint(t) {
+      var fx = t.fx, fy = t.fy, pw = Math.ceil(t.cb / fx), ph = Math.ceil(t.rb / fy);
+      if (!t.cvs) { t.cvs = document.createElement('canvas'); t.ctx = t.cvs.getContext('2d'); }
+      if (!t.img || t.cvs.width !== pw || t.cvs.height !== ph) {
+        t.cvs.width = pw; t.cvs.height = ph;
+        t.img = t.ctx.createImageData(pw, ph);
+      }
+      var d = t.img.data, lo = thr.lo, span = thr.hi - thr.lo;
+      d.fill(0);
+      for (var r = 0; r < t.rb; r++) {
+        var row = ((r / fy) | 0) * pw, i = r * t.cb;
+        for (var c = 0; c < t.cb; c++, i++) {
+          var a = (t.lr[i] - lo) / span;
+          if (a <= 0) continue;
+          var A = a >= 1 ? 255 : Math.round(a * 255), p = (row + ((c / fx) | 0)) * 4;
+          if (A <= d[p + 3]) continue;  // keep the brightest bin in each pooled pixel
+          var col = t.dSig[i] >= 0 ? GREEN : RED;
+          d[p] = col[0]; d[p + 1] = col[1]; d[p + 2] = col[2]; d[p + 3] = A;
+        }
+      }
+      t.ctx.putImageData(t.img, 0, 0);
+      t.dirty = false;
+    }
+
+    return {
+      is3d: false,
+      // labels.json: a list of files, {files}, or {scenes: [{files}]}.
+      boxes: function () {
+        return fetch('labels.json').then(function (r) { return r.json(); }).then(function (labels) {
+          var files = Array.isArray(labels) ? labels : (labels.files || []);
+          if (!files.length && labels.scenes) {
+            labels.scenes.forEach(function (s) { files = files.concat(s.files || []); });
+          }
+          var bbox = {};
+          files.forEach(function (f) { bbox[f.name] = f.bbox; });
+          return bbox;
+        });
+      },
+      dim: function (pct) {
+        var pane = map.getPane('tilePane');
+        if (pane) pane.style.filter = pct >= 100 ? '' : 'brightness(' + pct / 100 + ') saturate(0.4)';
+      },
+      guard: function (hud) {
+        L.DomEvent.disableClickPropagation(hud);
+        L.DomEvent.disableScrollPropagation(hud);
+      },
+      render: function () {
+        var g = geom(), size = map.getSize();
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, size.x, size.y);
+        ctx.imageSmoothingEnabled = false;
+        for (var ti = 0; ti < tensors.length; ti++) {
+          var t = tensors[ti];
+          if (!t.bbox) continue;
+          var p0 = toPoint(g, t.bbox[0], t.bbox[1]), p1 = toPoint(g, t.bbox[2], t.bbox[3]);
+          var w = p1.x - p0.x, h = p1.y - p0.y;
+          if (p0.x > size.x || p0.y > size.y || p0.x + w < 0 || p0.y + h < 0) continue;
+          var fx = Math.ceil(t.cb / Math.max(w * dpr, 1)), fy = Math.ceil(t.rb / Math.max(h * dpr, 1));
+          if (fx !== t.fx || fy !== t.fy) { t.fx = fx; t.fy = fy; t.dirty = true; }
+          if (t.dirty) paint(t);
+          ctx.drawImage(t.cvs, p0.x, p0.y, Math.max(w, 1), Math.max(h, 1));
+        }
+      },
+    };
   }
 
-  // ---------- overlay canvas ----------
-  var cvs = document.createElement('canvas');
-  cvs.style.cssText = 'position:absolute;left:0;top:0;pointer-events:none;z-index:450;';
-  map.getContainer().appendChild(cvs);
-  var ctx = cvs.getContext('2d');
-  var dpr = 1;
-  function resize() {
-    var s = map.getSize();
-    dpr = window.devicePixelRatio || 1;
-    cvs.width = Math.round(s.x * dpr);
-    cvs.height = Math.round(s.y * dpr);
-    cvs.style.width = s.x + 'px';
-    cvs.style.height = s.y + 'px';
-    needsDraw = true;
+  // The 3D viewer: tensors are boxes in a volume, each its 2D face extruded
+  // through its layer's depth, so the bins light a glow plane per layer
+  // (window.arbvisVolume.setGlow). Planes are at most GLOW_MAX texels a side
+  // (as live-engine's labels::GLOW_MAX, which sized the bins to match).
+  var GLOW_MAX = 256;
+  // Each glow update uploads every plane (~4 MB for Qwen3-0.6B), GPU work
+  // that competes with the engine's (in a browser session, the WebGPU one in
+  // the same GPU process), so the glow updates at most every GLOW_MIN_MS.
+  var GLOW_MIN_MS = 33;
+  // The viewer's render pixel ratio. At 2 (its default), a browser session
+  // ran at ~6 tok/s: the viewer's brick streaming never settled, and its
+  // uploads starved the engine; at 1, ~18 (the engine alone: ~22).
+  var GLOW_PIXEL_RATIO = 1;
+  function volumeView() {
+    var api = new Promise(function (resolve) {
+      if (window.arbvisVolume) return resolve(window.arbvisVolume);
+      window.addEventListener('arbvis-volume', function () { resolve(window.arbvisVolume); }, { once: true });
+    });
+    // The viewer's module has run by 'load'; one from before the glow API never will.
+    window.addEventListener('load', function () {
+      if (!window.arbvisVolume) console.error('[live] this 3D viewer has no glow API (window.arbvisVolume); render it with a newer modelweightvis');
+    });
+    var glow = null, dimPct = null, uploadedAt = -Infinity;
+    return {
+      is3d: true,
+      boxes: function () {
+        return api.then(function (v) { return v.ready; }).then(function (r) {
+          var vd = r.volDim, s = Math.min(GLOW_MAX / Math.max(vd[0], vd[1], 1), 1);
+          var W = Math.max(1, Math.ceil(vd[0] * s)), H = Math.max(1, Math.ceil(vd[1] * s));
+          var planes = [], plane = {}, bbox = {};
+          r.manifest.forEach(function (e) {
+            var b = e.bbox, k = b.z0 + ',' + b.z1;
+            if (!(k in plane)) { plane[k] = planes.length; planes.push([b.z0, b.z1]); }
+            bbox[e.name] = { x0: b.x0 * s, y0: b.y0 * s, x1: b.x1 * s, y1: b.y1 * s, k: plane[k] };
+          });
+          glow = { W: W, H: H, data: window.arbvisVolume.setGlow(W, H, planes) };
+          window.arbvisVolume.setPixelRatio(GLOW_PIXEL_RATIO);
+          if (dimPct != null) window.arbvisVolume.setBaseGain(dimPct / 100);
+          return bbox;
+        });
+      },
+      dim: function (pct) {
+        dimPct = pct;
+        api.then(function (v) { v.setBaseGain(pct / 100); });
+      },
+      guard: function () {},
+      // Splat each lit bin over the texels it covers, keeping the brightest.
+      render: function () {
+        if (!glow) return;
+        var now = performance.now();
+        if (now - uploadedAt < GLOW_MIN_MS) { needsDraw = true; return; }
+        uploadedAt = now;
+        var d = glow.data, W = glow.W, H = glow.H, lo = thr.lo, span = thr.hi - thr.lo;
+        d.fill(0);
+        for (var ti = 0; ti < tensors.length; ti++) {
+          var t = tensors[ti], b = t.bbox;
+          if (!b) continue;
+          var bw = (b.x1 - b.x0) / t.cb, bh = (b.y1 - b.y0) / t.rb, base = b.k * W * H;
+          for (var r = 0; r < t.rb; r++) {
+            var y0 = Math.max(0, Math.floor(b.y0 + r * bh));
+            var y1 = Math.min(H, Math.max(y0 + 1, Math.ceil(b.y0 + (r + 1) * bh)));
+            for (var c = 0, i = r * t.cb; c < t.cb; c++, i++) {
+              var a = (t.lr[i] - lo) / span;
+              if (a <= 0) continue;
+              var A = a >= 1 ? 255 : Math.round(a * 255), sg = t.dSig[i] >= 0 ? 255 : 0;
+              var x0 = Math.max(0, Math.floor(b.x0 + c * bw));
+              var x1 = Math.min(W, Math.max(x0 + 1, Math.ceil(b.x0 + (c + 1) * bw)));
+              for (var y = y0; y < y1; y++) {
+                for (var x = x0, p = 2 * (base + y * W + x0); x < x1; x++, p += 2) {
+                  if (A > d[p]) { d[p] = A; d[p + 1] = sg; }
+                }
+              }
+            }
+          }
+        }
+        window.arbvisVolume.updateGlow();
+      },
+    };
   }
-  resize();
-  map.on('resize', resize);
-  map.on('move zoomend viewreset', function () { needsDraw = true; });
-  map.on('zoomstart', function () { cvs.style.opacity = 0; });
-  map.on('zoomend', function () { cvs.style.opacity = 1; });
+  var view = (typeof map !== 'undefined' && typeof L !== 'undefined') ? leafletView() : volumeView();
 
   // ---------- HUD ----------
   var style = document.createElement('style');
   style.textContent =
     '#live-hud{position:absolute;left:10px;bottom:24px;z-index:1100;width:400px;background:rgba(0,0,0,.78);' +
     'color:#ddd;font:12px/1.45 monospace;border-radius:4px;padding:8px 10px;box-sizing:border-box}' +
+    '#live-hud.v3d{left:auto;right:10px}' +
     '#live-hud textarea{width:100%;height:54px;box-sizing:border-box;background:#111;color:#eee;border:1px solid #444;' +
     'border-radius:3px;font:12px monospace;padding:4px;resize:vertical}' +
     '#live-hud button{margin:4px 6px 4px 0;background:#2a2a2a;color:#eee;border:1px solid #555;border-radius:3px;' +
@@ -190,8 +341,8 @@
   var stat = el('div', { id: 'live-stat' }, 'connecting…');
   [loadBox, decision, ta, bGen, bRead, text, paceLbl, tauLbl, gainLbl, dimLbl, stat].forEach(function (n) { hud.appendChild(n); });
   document.body.appendChild(hud);
-  L.DomEvent.disableClickPropagation(hud);
-  L.DomEvent.disableScrollPropagation(hud);
+  view.guard(hud);
+  if (view.is3d) hud.className = 'v3d';
 
   tauIn.addEventListener('input', function () {
     cfg.tau = +tauIn.value; tauVal.textContent = cfg.tau + ' tok';
@@ -201,13 +352,9 @@
     updateContrast(true);
     tensors.forEach(function (t) { t.dirty = true; }); needsDraw = true;
   });
-  function applyDim() {
-    var pane = map.getPane('tilePane');
-    if (pane) pane.style.filter = cfg.dim >= 100 ? '' : 'brightness(' + cfg.dim / 100 + ') saturate(0.4)';
-  }
-  applyDim();
+  view.dim(cfg.dim);
   dimIn.addEventListener('input', function () {
-    cfg.dim = +dimIn.value; dimVal.textContent = cfg.dim + '% bright'; applyDim();
+    cfg.dim = +dimIn.value; dimVal.textContent = cfg.dim + '% bright'; view.dim(cfg.dim);
   });
   function send(mode) {
     var v = ta.value;
@@ -276,13 +423,8 @@
     return u;
   }
 
-  function init(meta, labels) {
-    var files = Array.isArray(labels) ? labels : (labels.files || []);
-    if (!files.length && labels.scenes) {
-      labels.scenes.forEach(function (s) { files = files.concat(s.files || []); });
-    }
-    var bbox = {};
-    files.forEach(function (f) { bbox[f.name] = f.bbox; });
+  // `bbox`: each tensor's box in the view (see views).
+  function init(meta, bbox) {
     var base = meta.baseline ? new Float32Array(b64bytes(meta.baseline).buffer) : null;
     var off = 0;
     tensors = meta.tensors.map(function (m) {
@@ -291,9 +433,6 @@
       if (!bb && m.name === 'lm_head.weight') {
         for (var k in bbox) if (/embed_tokens\.weight$/.test(k)) { bb = bbox[k]; break; }
       }
-      var c = document.createElement('canvas');
-      c.width = m.cb; c.height = m.rb;
-      var cx = c.getContext('2d');
       var t = {
         name: m.name, rb: m.rb, cb: m.cb, n: n, off: off, bbox: bb || null,
         // abs / sig: per-token smoothed targets; dAbs / dSig: what is drawn,
@@ -304,7 +443,7 @@
         learnBase: !base, seen: 0, eps: 1e-12,
         // fx / fy: bins per painted pixel when the tensor is drawn smaller than
         // its bin grid (max-pooled, so a lit bin never vanishes when zoomed out).
-        cvs: c, ctx: cx, img: cx.createImageData(m.cb, m.rb), fx: 1, fy: 1, dirty: true,
+        cvs: null, ctx: null, img: null, fx: 1, fy: 1, dirty: true,
       };
       if (base) {
         var s = 0;
@@ -317,7 +456,7 @@
     window.__live = { tensors: tensors, cfg: cfg };  // debugging handle
     matched = tensors.filter(function (t) { return t.bbox; }).length;
     var missing = tensors.filter(function (t) { return !t.bbox; }).map(function (t) { return t.name; });
-    if (missing.length) console.warn('[live] tensors with no rectangle in labels.json:', missing);
+    if (missing.length) console.warn('[live] tensors with no box in the viewer:', missing);
     refreshStat();
   }
 
@@ -506,29 +645,6 @@
     else { thr.lo += 0.1 * (lo - thr.lo); thr.hi += 0.1 * (hi - thr.hi); }
   }
 
-  function paint(t) {
-    var fx = t.fx, fy = t.fy, pw = Math.ceil(t.cb / fx), ph = Math.ceil(t.rb / fy);
-    if (t.cvs.width !== pw || t.cvs.height !== ph) {
-      t.cvs.width = pw; t.cvs.height = ph;
-      t.img = t.ctx.createImageData(pw, ph);
-    }
-    var d = t.img.data, lo = thr.lo, span = thr.hi - thr.lo;
-    d.fill(0);
-    for (var r = 0; r < t.rb; r++) {
-      var row = ((r / fy) | 0) * pw, i = r * t.cb;
-      for (var c = 0; c < t.cb; c++, i++) {
-        var a = (t.lr[i] - lo) / span;
-        if (a <= 0) continue;
-        var A = a >= 1 ? 255 : Math.round(a * 255), p = (row + ((c / fx) | 0)) * 4;
-        if (A <= d[p + 3]) continue;  // keep the brightest bin in each pooled pixel
-        var col = t.dSig[i] >= 0 ? GREEN : RED;
-        d[p] = col[0]; d[p + 1] = col[1]; d[p + 2] = col[2]; d[p + 3] = A;
-      }
-    }
-    t.ctx.putImageData(t.img, 0, 0);
-    t.dirty = false;
-  }
-
   var EASE = 0.3;      // per animation frame: ~90% of the way to a new token in ~6 frames
   var fading = false;  // decaying targets after generation stops
   function draw() {
@@ -556,21 +672,7 @@
     if (live.length && (animate || idle)) easeText(idle);
     if (!needsDraw) return;
     needsDraw = false;
-    var g = geom(), size = map.getSize();
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, size.x, size.y);
-    ctx.imageSmoothingEnabled = false;
-    for (ti = 0; ti < tensors.length; ti++) {
-      t = tensors[ti];
-      if (!t.bbox) continue;
-      var p0 = toPoint(g, t.bbox[0], t.bbox[1]), p1 = toPoint(g, t.bbox[2], t.bbox[3]);
-      var w = p1.x - p0.x, h = p1.y - p0.y;
-      if (p0.x > size.x || p0.y > size.y || p0.x + w < 0 || p0.y + h < 0) continue;
-      var fx = Math.ceil(t.cb / Math.max(w * dpr, 1)), fy = Math.ceil(t.rb / Math.max(h * dpr, 1));
-      if (fx !== t.fx || fy !== t.fy) { t.fx = fx; t.fy = fy; t.dirty = true; }
-      if (t.dirty) paint(t);
-      ctx.drawImage(t.cvs, p0.x, p0.y, Math.max(w, 1), Math.max(h, 1));
-    }
+    view.render();
   }
 
   function start() {
@@ -584,7 +686,7 @@
       prompt: onPrompt,
       pace: onPace,
     });
-    Promise.all([transport.meta(), fetch('labels.json').then(function (r) { return r.json(); })])
+    Promise.all([transport.meta(), view.boxes()])
       .then(function (res) {
         init(res[0], res[1]);
         showLoad();

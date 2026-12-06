@@ -28,14 +28,13 @@ use crate::live::{resolve_model_dir, Calibration, LiveOpts};
 use crate::probe::{ProbeOpts, ProbeSource};
 
 /// Everything that picks what to render or where: `--live` renders nothing.
-const LIVE_REFUSES: [&str; 8] = [
+const LIVE_REFUSES: [&str; 7] = [
     "moe",
     "diff",
     "files",
     "file_list",
     "out",
     "space",
-    "three_d",
     "regen_html",
 ];
 
@@ -453,6 +452,7 @@ impl ModelArgs {
             open: !self.live_no_open,
             out: self.live_out.clone(),
             space: self.live_space.clone(),
+            three_d: self.arbvis.three_d(),
         }))
     }
 }
@@ -524,7 +524,6 @@ mod tests {
             &["hf://x/y"][..],
             &["--out", "o"],
             &["--space", "u/s"],
-            &["--3d"],
             &["--regen-html", "d"],
             &["--moe", "x"],
         ] {
@@ -550,6 +549,9 @@ mod tests {
             "a browser bundle renders its own viewer"
         );
         assert!(parse(["--live-out", "o", "hf://x/y"]).is_err());
+        let o = parse(["--live", m, "--3d"]).unwrap().live_opts().unwrap().unwrap();
+        assert!(o.three_d, "--live lights the 3D viewer with --3d");
+        assert!(!parse(["--live", m]).unwrap().live_opts().unwrap().unwrap().three_d);
         let missing = parse(["--live", "no/such-model-here"]).unwrap();
         assert!(missing.live_opts().unwrap().is_err());
     }

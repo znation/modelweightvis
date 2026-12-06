@@ -2,6 +2,7 @@
 //! each prompt token by token, publishing one frame per token at the pace the
 //! viewer sets.
 
+use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender};
@@ -55,16 +56,20 @@ pub struct LiveOpts {
     pub out: Option<PathBuf>,
     /// Deploy the browser live view to this Space.
     pub space: Option<String>,
+    /// Light the 3D (`--3d`) viewer instead of the 2D one.
+    pub three_d: bool,
 }
 
 /// `rt` runs the viewer render when `opts.viewer` is `None`.
 pub fn run(opts: LiveOpts, rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
+    // Canonical: the server serves only files under it (see server::static_path).
     let viewer = match &opts.viewer {
-        Some(dir) => dir
-            .canonicalize()
-            .with_context(|| format!("--live-viewer {}", dir.display()))?,
-        None => viewer::cached(&opts.model, &opts.name, rt)?,
+        Some(dir) => dir.clone(),
+        None => viewer::cached(&opts.model, &opts.name, opts.three_d, rt)?,
     };
+    let viewer = viewer
+        .canonicalize()
+        .with_context(|| format!("the viewer {}", viewer.display()))?;
     if !viewer.join("index.html").is_file() {
         bail!(
             "{} has no index.html; pass a directory rendered with `modelweightvis <model> --out <dir>`",
@@ -159,15 +164,9 @@ pub(super) fn prepare(
 
     let device = pick_device(opts.cpu);
     let t0 = Instant::now();
-    let bboxes = labels::bboxes(&std::fs::read(viewer.join("labels.json")).unwrap_or_default());
+    let (bboxes, bin_px) = viewer_boxes(viewer, opts.bin_px);
     let mut engine = engine::open(&opts.model, &device, |name, rows, cols, sparse| {
-        choose_bins(
-            rows,
-            cols,
-            labels::bbox_for(&bboxes, name),
-            opts.bin_px,
-            sparse,
-        )
+        choose_bins(rows, cols, labels::bbox_for(&bboxes, name), bin_px, sparse)
     })?;
     let text = TextCodec::load(&opts.model)?;
     let sizes: Vec<usize> = engine.specs().iter().map(|s| s.len()).collect();
@@ -238,6 +237,19 @@ pub(super) fn prepare(
         sizes,
         meta,
     })
+}
+
+/// Each tensor's rectangle in `viewer` and the units per bin: canvas pixels
+/// from a 2D viewer's `labels.json` (`bin_px` per bin), or glow texels from a
+/// 3D viewer's `meta.json` (one per bin: the glow is already coarse).
+fn viewer_boxes(viewer: &Path, bin_px: usize) -> (HashMap<String, (f64, f64)>, usize) {
+    match std::fs::read(viewer.join("labels.json")) {
+        Ok(json) => (labels::bboxes(&json), bin_px),
+        Err(_) => (
+            labels::volume_faces(&std::fs::read(viewer.join("meta.json")).unwrap_or_default()),
+            1,
+        ),
+    }
 }
 
 /// Open `url` in the default browser; a failure only costs the convenience.
@@ -625,6 +637,7 @@ mod tests {
             open: false,
             out: None,
             space: None,
+            three_d: false,
         };
         let prompt = Prompt {
             mode,

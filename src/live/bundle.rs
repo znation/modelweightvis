@@ -66,7 +66,7 @@ pub fn run(opts: &LiveOpts, rt: &Runtime) -> anyhow::Result<()> {
         return done;
     };
     eprintln!("[live] rendering the viewer into {}", out.display());
-    viewer::render(&opts.model, &opts.name, out, rt)?;
+    viewer::render(&opts.model, &opts.name, out, opts.three_d, rt)?;
     anyhow::ensure!(
         viewer::is_viewer(out),
         "the render left no viewer in {}",
@@ -138,11 +138,14 @@ fn write(out: &Path, meta: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Replace `from` with `to` in the viewer's index.html and labels.json.
+/// Replace `from` with `to` in the viewer's index.html and labels.json (2D)
+/// or meta.json (3D).
 fn scrub(out: &Path, from: &str, to: &str) -> anyhow::Result<()> {
-    for name in ["index.html", "labels.json"] {
+    for name in ["index.html", "labels.json", "meta.json"] {
         let path = out.join(name);
-        let text = std::fs::read_to_string(&path)?;
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
         if text.contains(from) {
             std::fs::write(&path, text.replace(from, to))?;
         }
