@@ -1,10 +1,12 @@
 //! `--live MODEL --live-out DIR` / `--live-space SPACE`: a live view with no
-//! server. The rendered viewer gets a `live/` directory holding the engine as
+//! server. The rendered viewer gets a `live-<hash>/` directory holding the engine as
 //! WebAssembly (`live-engine/web/pkg`, built by `live-engine/build-web.sh`),
 //! the in-page session (`live-engine/web/live.js`), the overlay, and
 //! `meta.json`: the session metadata the server would serve (bin grid and
 //! calibration baseline, measured here), plus where the page streams the
-//! weights from, a Hub repo at a pinned revision.
+//! weights from, a Hub repo at a pinned revision. The hash is of the
+//! directory's contents: the Space app serves assets as immutable, so a new
+//! bundle must come at new URLs (index.html itself is not cached that way).
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -19,7 +21,7 @@ use super::session::{prepare, LiveOpts, Prepared};
 use super::viewer;
 use crate::ModelArgs;
 
-/// Everything `live/` holds besides `meta.json`.
+/// Everything `live-<hash>/` holds besides `meta.json`.
 const ASSETS: [(&str, &[u8]); 4] = [
     ("live.js", include_bytes!("../../live-engine/web/live.js")),
     ("overlay.js", OVERLAY_JS.as_bytes()),
@@ -33,7 +35,20 @@ const ASSETS: [(&str, &[u8]); 4] = [
     ),
 ];
 
-const SESSION_TAG: &str = r#"<script type="module" src="live/live.js"></script>"#;
+/// Marks the script tag that loads the session, so a rewrite replaces it.
+const SESSION_ATTR: &str = "data-live-session";
+
+/// `live-<hash>`: named for its contents (FNV-1a over `meta.json` and the assets).
+fn live_dir_name(meta: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let parts = std::iter::once(meta.as_bytes()).chain(ASSETS.iter().map(|(_, b)| *b));
+    for part in parts {
+        for &b in part.iter().chain(&[0u8]) {
+            h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    format!("live-{h:016x}")
+}
 
 pub fn run(opts: &LiveOpts, rt: &Runtime) -> anyhow::Result<()> {
     let (repo, revision) = hub_origin(&opts.model)?;
@@ -91,23 +106,35 @@ pub fn run(opts: &LiveOpts, rt: &Runtime) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Add `live/` to the rendered viewer in `out` and load it from index.html.
+/// Add `live-<hash>/` to the rendered viewer in `out` (replacing any older
+/// one) and load it from index.html.
 fn write(out: &Path, meta: &Value) -> anyhow::Result<()> {
-    let live = out.join("live");
+    let meta = meta.to_string();
+    let name = live_dir_name(&meta);
+    for e in std::fs::read_dir(out)?.flatten() {
+        let old = e.file_name().to_string_lossy().into_owned();
+        if old.starts_with("live-") && old != name && e.path().is_dir() {
+            std::fs::remove_dir_all(e.path())?;
+        }
+    }
+    let live = out.join(&name);
     std::fs::create_dir_all(live.join("pkg"))?;
-    std::fs::write(live.join("meta.json"), meta.to_string())?;
-    for (name, bytes) in ASSETS {
-        std::fs::write(live.join(name), bytes).with_context(|| format!("writing live/{name}"))?;
+    std::fs::write(live.join("meta.json"), &meta)?;
+    for (file, bytes) in ASSETS {
+        std::fs::write(live.join(file), bytes).with_context(|| format!("writing {name}/{file}"))?;
     }
     let index = out.join("index.html");
-    let html = std::fs::read_to_string(&index)?;
-    if !html.contains(SESSION_TAG) {
-        let html = match html.rfind("</body>") {
-            Some(i) => format!("{}{SESSION_TAG}\n{}", &html[..i], &html[i..]),
-            None => format!("{html}\n{SESSION_TAG}\n"),
-        };
-        std::fs::write(&index, html)?;
-    }
+    let html: String = std::fs::read_to_string(&index)?
+        .lines()
+        .filter(|l| !l.contains(SESSION_ATTR))
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    let tag = format!(r#"<script type="module" {SESSION_ATTR} src="{name}/live.js"></script>"#);
+    let html = match html.rfind("</body>") {
+        Some(i) => format!("{}{tag}\n{}", &html[..i], &html[i..]),
+        None => format!("{html}{tag}\n"),
+    };
+    std::fs::write(&index, html)?;
     Ok(())
 }
 
@@ -204,22 +231,34 @@ mod tests {
     }
 
     #[test]
-    fn write_adds_the_session_once() {
+    fn write_replaces_the_session_with_one_named_for_its_contents() {
         let out = tempfile::tempdir().unwrap();
         let index = out.path().join("index.html");
-        std::fs::write(&index, "<html><body><p>map</p></body></html>").unwrap();
+        std::fs::write(&index, "<html><body><p>map</p></body></html>\n").unwrap();
+        let old = json!({"repo": "a/b", "tensors": [], "baseline": "x"});
         let meta = json!({"repo": "a/b", "tensors": []});
+        write(out.path(), &old).unwrap();
         write(out.path(), &meta).unwrap();
         write(out.path(), &meta).unwrap();
+        let name = live_dir_name(&meta.to_string());
+        assert_ne!(name, live_dir_name(&old.to_string()));
         let html = std::fs::read_to_string(&index).unwrap();
-        assert_eq!(html.matches(SESSION_TAG).count(), 1);
-        assert!(html.ends_with(&format!("{SESSION_TAG}\n</body></html>")));
-        let live = out.path().join("live");
+        assert_eq!(html.matches(SESSION_ATTR).count(), 1, "{html}");
+        assert!(html.contains(&format!(r#"src="{name}/live.js""#)), "{html}");
+        assert!(html.ends_with("</script>\n</body></html>\n"), "{html}");
+        let dirs: Vec<String> = std::fs::read_dir(out.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("live-"))
+            .collect();
+        assert_eq!(dirs, [name.as_str()], "the older bundle is removed");
+        let live = out.path().join(&name);
         let got: Value =
             serde_json::from_slice(&std::fs::read(live.join("meta.json")).unwrap()).unwrap();
         assert_eq!(got, meta);
-        for (name, bytes) in ASSETS {
-            assert_eq!(std::fs::read(live.join(name)).unwrap(), bytes, "{name}");
+        for (file, bytes) in ASSETS {
+            assert_eq!(std::fs::read(live.join(file)).unwrap(), bytes, "{file}");
         }
         let wasm = std::fs::read(live.join("pkg/live_engine_bg.wasm")).unwrap();
         assert_eq!(&wasm[..4], b"\0asm");

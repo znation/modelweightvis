@@ -23,7 +23,9 @@ function emit(ev, data) {
   if (ev === 'status' || ev === 'pace') replay[ev] = data;
   (handlers[ev] || []).forEach((h) => h(data));
 }
-const status = (state, detail) => emit('status', { state, detail });
+// `progress` in [0, 1], when the step has a known size.
+const status = (state, detail, progress) =>
+  emit('status', progress == null ? { state, detail } : { state, detail, progress });
 
 // ---------- pace and prompts ----------
 // A prompt runs until it ends or a newer one replaces it (its epoch then is
@@ -86,6 +88,8 @@ async function folder() {
 }
 const fileName = (url) => url.replace(/^https:\/\//, '').replace(/[^A-Za-z0-9._-]/g, '_');
 
+let downloads = 0;  // files fetched from the network so far
+
 async function open(dir, url, size) {
   const name = fileName(url);
   if (dir) {
@@ -94,6 +98,7 @@ async function open(dir, url, size) {
       if (size == null || file.size === size) return file.stream();
     } catch {}
   }
+  downloads++;
   const r = await fetch(url);
   if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
   let w = null;
@@ -144,10 +149,11 @@ async function bytes(dir, url) {
 
 async function load(meta) {
   const hub = `https://huggingface.co/${meta.repo}/resolve/${meta.revision}/`;
-  status('loading', 'starting WebGPU');
+  status('loading', 'starting WebGPU', 0);
   const dir = await folder();
   if (dir) await prune(dir, meta);
   await init({ module_or_path: new URL('pkg/live_engine_bg.wasm', here) });
+  status('loading', 'fetching the tokenizer', 0);
   const [config, tokenizer] = await Promise.all([bytes(dir, hub + 'config.json'), bytes(dir, hub + 'tokenizer.json')]);
   const engine = await LiveEngine.create(config, tokenizer, JSON.stringify(meta.tensors));
   // The overlay reads the frame by meta.json's tensor order.
@@ -159,7 +165,11 @@ async function load(meta) {
   const mb = (n) => (n / 1e6).toFixed(0);
   let done = 0, shown = 0;
   for (const [i, name] of meta.files.entries()) {
+    const before = downloads;
     const reader = (await open(dir, hub + name, meta.sizes[i])).getReader();
+    const how = downloads > before
+      ? 'downloading the weights from the Hugging Face Hub (first visit only)'
+      : "reading the weights from this browser's storage";
     for (;;) {
       const { value, done: end } = await reader.read();
       if (end) break;
@@ -167,11 +177,17 @@ async function load(meta) {
       done += value.length;
       if (performance.now() - shown > 250) {
         shown = performance.now();
-        status('loading', `${meta.model}: ${mb(done)} / ${mb(total)} MB of weights`);
+        status('loading', `${how}: ${mb(done)} / ${mb(total)} MB`, done / total);
       }
     }
   }
   engine.finish_load();
+  // One throwaway step, so the browser compiles every kernel now rather than
+  // stalling the first prompt.
+  status('loading', 'preparing the GPU kernels', 1);
+  const [a, b] = engine.encode('Hello world');
+  (await engine.step(a, b ?? a, 0)).free();
+  engine.reset();
   return engine;
 }
 
@@ -308,6 +324,6 @@ document.body.appendChild(overlay);
     status('ready', `type a prompt (${engine.adapter()})`);
   } catch (e) {
     console.error('[live] loading failed:', e);
-    status('error', `loading failed: ${e.message || e}`);
+    status('error', String(e.message || e));
   }
 })();

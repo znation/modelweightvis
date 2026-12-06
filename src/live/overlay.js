@@ -122,7 +122,14 @@
     '#live-text span.miss{text-decoration:underline dotted rgba(255,110,110,.5)}' +
     '#live-hud label{display:flex;align-items:center;gap:6px;color:#aaa}#live-hud input[type=range]{flex:1}' +
     '#live-stat{color:#888;margin-top:2px}#live-now{color:#aaa;min-height:1.45em}' +
-    '#live-now b.g{color:rgb(70,255,130)}#live-now b.r{color:rgb(255,70,70)}';
+    '#live-now b.g{color:rgb(70,255,130)}#live-now b.r{color:rgb(255,70,70)}' +
+    '#live-load{background:#3a2c08;border:1px solid #b8860b;color:#ffd77a;border-radius:3px;padding:6px 8px;' +
+    'margin-bottom:6px;font-weight:bold}#live-load.err{background:#3a0d0d;border-color:#c0392b;color:#ff9b8f}' +
+    '#live-load .bar{height:6px;background:#1a1405;border-radius:3px;margin-top:5px;overflow:hidden}' +
+    '#live-load .fill{height:100%;width:0;background:#ffb84d;transition:width .25s}' +
+    '#live-load.err .bar{display:none}' +
+    '#live-load .bar.spin .fill{width:30%;animation:live-spin 1.2s ease-in-out infinite}' +
+    '@keyframes live-spin{0%{margin-left:-30%}100%{margin-left:100%}}';
   document.head.appendChild(style);
 
   var hud = document.createElement('div');
@@ -144,7 +151,17 @@
     decision.appendChild(document.createTextNode(' the chosen token'));
   }
   showKey();
-  var ta = el('textarea', { placeholder: 'Prompt to generate from, or text to read…' });
+  // Until the model is ready: what it is doing, with a progress bar, and
+  // the prompt buttons disabled.
+  var loadBox = el('div', { id: 'live-load' });
+  var loadMsg = el('div', {}, 'Connecting…');
+  var loadBar = el('div', { class: 'bar spin' });
+  var loadFill = el('div', { class: 'fill' });
+  loadBar.appendChild(loadFill);
+  loadBox.appendChild(loadMsg);
+  loadBox.appendChild(loadBar);
+  var PROMPT_HINT = 'Prompt to generate from, or text to read…';
+  var ta = el('textarea', { placeholder: PROMPT_HINT });
   var bGen = el('button', {}, 'Generate');
   var bRead = el('button', {}, 'Read as text');
   var text = el('div', { id: 'live-text' });
@@ -171,7 +188,7 @@
   var dimVal = el('span', {}, cfg.dim + '% bright');
   dimLbl.appendChild(dimIn); dimLbl.appendChild(dimVal);
   var stat = el('div', { id: 'live-stat' }, 'connecting…');
-  [decision, ta, bGen, bRead, text, paceLbl, tauLbl, gainLbl, dimLbl, stat].forEach(function (n) { hud.appendChild(n); });
+  [loadBox, decision, ta, bGen, bRead, text, paceLbl, tauLbl, gainLbl, dimLbl, stat].forEach(function (n) { hud.appendChild(n); });
   document.body.appendChild(hud);
   L.DomEvent.disableClickPropagation(hud);
   L.DomEvent.disableScrollPropagation(hud);
@@ -221,6 +238,30 @@
     refreshStat();
   }
 
+  // The latest status: loading (detail, and progress in [0, 1] when known),
+  // calibrating, ready, running or error.
+  var lastStatus = { state: 'loading' };
+  function onStatus(s) {
+    lastStatus = s;
+    setStat(s.state + (s.detail ? ': ' + s.detail : ''));
+    showLoad();
+  }
+  function showLoad() {
+    var s = lastStatus;
+    var up = (s.state === 'ready' || s.state === 'running') && tensors.length > 0;
+    bGen.disabled = bRead.disabled = !up;
+    loadBox.style.display = up ? 'none' : '';
+    ta.placeholder = up ? PROMPT_HINT : 'You can type while the model loads…';
+    if (up) return;
+    var err = s.state === 'error';
+    loadBox.className = err ? 'err' : '';
+    var what = { loading: 'Loading the model', calibrating: 'Calibrating', error: 'The model could not load' }[s.state] ||
+      'Getting ready';
+    loadMsg.textContent = what + (s.detail ? ': ' + s.detail : '…');
+    var known = typeof s.progress === 'number';
+    loadBar.className = known ? 'bar' : 'bar spin';
+    loadFill.style.width = known ? Math.round(100 * Math.min(Math.max(s.progress, 0), 1)) + '%' : '';
+  }
   var statState = 'connecting';
   function setStat(s) { statState = s; refreshStat(); }
   function refreshStat() {
@@ -535,19 +576,21 @@
   function start() {
     // Status first, so loading progress shows while the model gets ready.
     setStat('waiting for the model (loading / calibrating)…');
+    showLoad();
     transport.subscribe({
       token: onToken,
       frame: onFrame,
-      status: function (s) { setStat(s.state + (s.detail ? ': ' + s.detail : '')); },
+      status: onStatus,
       prompt: onPrompt,
       pace: onPace,
     });
     Promise.all([transport.meta(), fetch('labels.json').then(function (r) { return r.json(); })])
       .then(function (res) {
         init(res[0], res[1]);
+        showLoad();
         requestAnimationFrame(draw);
       })
-      .catch(function (e) { setStat('error: ' + e.message); });
+      .catch(function (e) { onStatus({ state: 'error', detail: e.message }); });
   }
   start();
 })();
